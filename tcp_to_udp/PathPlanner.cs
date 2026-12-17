@@ -1777,7 +1777,7 @@ namespace tcp_to_udp
         
 
     }
-    public class StepperPrinter
+    public partial class StepperPrinter
     {
 
         public double safe_z = 30; //150
@@ -1789,8 +1789,8 @@ namespace tcp_to_udp
 
         public StepperFrame offset_plate = new StepperFrame(new Point3d_GL(0, 0, 0), 0, 0);
 
-        public StepperFrame[] offset_nossle = { new StepperFrame(new Point3d_GL(0, 0, 0), 0, 0), new StepperFrame(new Point3d_GL(0, 0, 0), 0, 0), new StepperFrame(new Point3d_GL(0, 0, 0), 0, 0), new StepperFrame(new Point3d_GL(0, 0, 0), 0, 0) };
-        public StepperFrame[] offset_zero_pos = { new StepperFrame(new Point3d_GL(0, 0, 0), 0, 0), new StepperFrame(new Point3d_GL(0, 0, 0), 0, 0), new StepperFrame(new Point3d_GL(0, 0, 0), 0, 0), new StepperFrame(new Point3d_GL(0, 0, 0), 0, 0) };
+        public StepperFrame[] offset_nossle = new_frames(HEADS);      // мембранный принтер: 6 головок
+        public StepperFrame[] offset_zero_pos = new_frames(HEADS);
 
         public StepperFrame offset_internal = new StepperFrame(new Point3d_GL(0, 0, 0), 0, 0);
 
@@ -1908,27 +1908,7 @@ namespace tcp_to_udp
         public long[] cur_pos = new long[] { 0, 0, 0, 0 };   // X, Y, Z активного шприца, E активного шприца (шаги)
         public long[] all_pos = new long[8];                 // Fabion: все 8 моторов (шаги)
 
-        //---------------- Fabion: картезианская кинематика, 3 шприца ----------------
-        // Моторы: 0 X, 1 Y, 2..4 Z1..Z3, 5..7 E1..E3. tool_active = 0..2.
-        public const int TOOLS_COUNT = 3;
-        public int z_motor(int tool) { return 2 + Math.Clamp(tool, 0, TOOLS_COUNT - 1); }
-        public int e_motor(int tool) { return 5 + Math.Clamp(tool, 0, TOOLS_COUNT - 1); }
-        public int z_motor() { return z_motor(tool_active); }
-        public int e_motor() { return e_motor(tool_active); }
-        public double steps_mm(int motor)
-        {
-            if (settins_string != null && settins_string.steps_per_mm1 != null && motor < settins_string.steps_per_mm1.Length && settins_string.steps_per_mm1[motor] > 0)
-                return settins_string.steps_per_mm1[motor];
-            return 100;
-        }
-        // Обновить положение по телеметрии (все 8 моторов)
-        public void set_all_pos(long[] pos8)
-        {
-            all_pos = (long[])pos8.Clone();
-            cur_pos = new long[] { all_pos[0], all_pos[1], all_pos[z_motor()], all_pos[e_motor()] };
-        }
-        // Положение мотора в мм (машинные координаты)
-        public double motor_mm(int motor) { return all_pos[motor] / steps_mm(motor); }
+        // Мембранный принтер: головки, моторы, steps_mm, set_all_pos, motor_mm — в Membrane.cs
         public long[] prev_pos = new long[] { 0, 0, 0, 0 };
 
 
@@ -1979,14 +1959,14 @@ namespace tcp_to_udp
         public int calibrate_nossle_stage_counter = 0;
         public List<StepperFrame> calibrate_nossle_frames = new List<StepperFrame>();
 
-        public int[] tool_inds = new int[4];
+        public int[] tool_inds = new int[HEADS];
         public bool main_alternately_commands_exec = false;
 
 
 
 
-        public bool[] tool_calibrated_auto = { false, false, false, false };
-        public bool[] tool_calibrated_manual = { false, false, false, false };
+        public bool[] tool_calibrated_auto = new bool[HEADS];
+        public bool[] tool_calibrated_manual = new bool[HEADS];
         public StepperFrame[] prepare_alternate_g_code_to_load(StepperFrame[] stepper_frames, StepperFrame offset, StepperFrame cur_frame)
         {
             var frames_out = new List<StepperFrame>();
@@ -2100,13 +2080,11 @@ namespace tcp_to_udp
         {
             var coms = new List<StepperFrame>();
             cur_prog_number++;
-            coms.Add(new StepperFrame(1, 588, "A0 F0 B" + lookup_buf + " C" + stepper_frames.Length, true));//   ring_buf_all_counter_write
-            //coms.Add();//  e = 0
-            var com_reset_e = new StepperFrame(1, 587, "I" + e_motor() + " C0", true);
-            com_reset_e.reset_extr = true;
-            coms.Add(com_reset_e);
-            // Fabion: буфер платы ведёт Z и E активного шприца
-            coms.Add(new StepperFrame(1, 588, "K" + z_motor() + " L" + e_motor(), true));
+            var com_init = new StepperFrame(1, 588, "A0 F0 B" + lookup_buf + " C" + stepper_frames.Length, true);//   ring_buf_all_counter_write
+            com_init.mirror2 = true;                    // обе платы получают одинаковый участок
+            coms.Add(com_init);
+            // мембранный принтер: сброс E ведущих головок и маски Z/E на обеих платах
+            coms.AddRange(ring_setup_frames());
             var stop_len = comp_stop_len(stepper_frames);
             abs_pos_extr = 0;
             int i_start = Math.Min(StepperPrinter.prog_loaded_bef_start, stop_len - 1);
@@ -2119,6 +2097,7 @@ namespace tcp_to_udp
                 {
                     var fr_len = new StepperFrame(1, 588, "A1 D0 H" + cur_prog_number, true);
                     fr_len.len = stop_len;
+                    fr_len.mirror2 = true;              // старт обеих плат — одной пачкой команд
                     coms.Add(fr_len); //ring_buf_en = 1; ring_buf_counter = 0; ring_buf_end = stepper_frames.Length
                 }
 
@@ -2216,10 +2195,9 @@ namespace tcp_to_udp
             var e_off = 0d;
             var e_shift = 0d;                        // E на момент последней команды шлюза (T, G54): участок после неё начинается с E = 0
             var vel_cur = 10d;                       // мм/с
+            var table_deg = new double[] { motor_mm2(0), motor_mm2(1) };   // стол A, B (плата 2), градусы
             bool pos_rel = false, extr_rel = false;
             double arc_seg = 0.2;                    // длина хорды при разбиении дуг, мм
-
-            if (dest_coordinate_system == coordinate_system.AUTO) coms.Add(new StepperFrame(0, 631, ""));
 
             Action add_move = () => coms.Add(new StepperFrame(pos + p_off, e_pos + e_off - e_shift, vel_cur));
 
@@ -2233,10 +2211,9 @@ namespace tcp_to_udp
                 if (w[0].Key == 'T')
                 {
                     int tool = (int)w[0].Value;
-                    coms.Add(new StepperFrame(0, 620, tool.ToString()));
-                    if (dest_coordinate_system == coordinate_system.AUTO) coms.Add(new StepperFrame(0, 631, ""));
-                    if (dest_coordinate_system == coordinate_system.MANUAL) coms.Add(new StepperFrame(0, 640, "0"));
-                    if (dest_coordinate_system == coordinate_system.AUTO) coms.Add(new StepperFrame(0, 640, "1"));
+                    // мембранный принтер: T<n> — печатает только головка n (1..6)
+                    if (tool >= 1 && tool <= HEADS) coms.Add(new StepperFrame(0, 650, (1 << (tool - 1)).ToString()));
+                    else Console.WriteLine("G-код: T" + tool + " — головки нумеруются с 1 до " + HEADS);
                     e_shift = e_pos + e_off;
                     continue;
                 }
@@ -2249,6 +2226,29 @@ namespace tcp_to_udp
                 var code = w[0].Value;
                 var args = w.GetRange(1, w.Count - 1);
 
+                if (letter == 'G' && (code == 0 || code == 1) && (has(args, 'A') || has(args, 'B')))
+                {
+                    // поворотный стол: отдельный шаг перед движением строки (с остановкой каретки)
+                    var tvel = has(args, 'F') ? get(args, 'F') / 60d : table_vel;
+                    var table_frames = new List<StepperFrame>();
+                    foreach (var ax in new[] { 'A', 'B' })
+                    {
+                        if (!has(args, ax)) continue;
+                        int ti = ax == 'A' ? 0 : 1;
+                        table_deg[ti] = pos_rel ? table_deg[ti] + get(args, ax) : get(args, ax);
+                        table_frames.Add(new StepperFrame(2, 587, "I" + ti + " M" + tvel.ToString(CultureInfo.InvariantCulture), false, 0));
+                        table_frames.Add(new StepperFrame(2, 587, "I" + ti + " P" + table_deg[ti].ToString(CultureInfo.InvariantCulture), false, 0));
+                    }
+                    if (table_frames.Count > 0) table_frames[table_frames.Count - 1].consider_all_steps2 = 1;   // дождаться стола
+                    coms.AddRange(table_frames);
+                }
+                if (letter == 'M' && code == 650)
+                {
+                    // M650 S<маска> — какие головки печатают (бит 0 — головка 1)
+                    coms.Add(new StepperFrame(0, 650, ((int)get(args, 'S')).ToString()));
+                    e_shift = e_pos + e_off;
+                    continue;
+                }
                 if (letter == 'G' && (code == 0 || code == 1))
                 {
                     if (has(args, 'F')) vel_cur = get(args, 'F') / 60d;
@@ -2331,7 +2331,13 @@ namespace tcp_to_udp
                 else if (letter == 'G' && code == 28)
                 {
                     bool any = has(args, 'X') || has(args, 'Y') || has(args, 'Z');
-                    if (!any) coms.Add(new StepperFrame(1, 589, "X12"));   // все оси: Z1..Z3, затем X, Y
+                    if (!any)
+                    {
+                        // все оси обеих плат: Z, затем X, Y (плата 1) и стол A, B (плата 2)
+                        coms.Add(new StepperFrame(1, 589, "X12", false, 0));
+                        coms.Add(new StepperFrame(2, 589, "X12"));
+                        coms.Add(new StepperFrame(0, 1, 1, 0, 0, 0));
+                    }
                     else
                     {
                         if (has(args, 'Z')) { coms.Add(new StepperFrame(1, 587, "I2 H", false, 0)); coms.Add(new StepperFrame(1, 587, "I3 H", false, 0)); coms.Add(new StepperFrame(1, 587, "I4 H")); }
@@ -2483,8 +2489,9 @@ namespace tcp_to_udp
             var pos = new long[] { 0, 0, 0, 0, 0 };
             pos[0] = (long)Math.Round(p.x * steps_mm(0));
             pos[1] = (long)Math.Round(p.y * steps_mm(1));
-            pos[2] = (long)Math.Round(p.z * steps_mm(z_motor()));
-            pos[3] = (long)Math.Round(frame.e * steps_mm(e_motor()));
+            var lb = head_board(tool_active);           // ведущая головка может быть на плате 2
+            pos[2] = (long)Math.Round(p.z * steps_mm_b(lb, z_motor()));
+            pos[3] = (long)Math.Round(frame.e * steps_mm_b(lb, e_motor()));
             pos[4] = (long)(frame.time_abs * t_coef);
             return pos;
         }
@@ -2843,8 +2850,9 @@ namespace tcp_to_udp
         {
             var x = pos[0] / steps_mm(0);
             var y = pos[1] / steps_mm(1);
-            var z = pos[2] / steps_mm(z_motor());
-            var e = pos.Length > 3 ? pos[3] / steps_mm(e_motor()) : 0;
+            var lb = head_board(tool_active);
+            var z = pos[2] / steps_mm_b(lb, z_motor());
+            var e = pos.Length > 3 ? pos[3] / steps_mm_b(lb, e_motor()) : 0;
             return new StepperFrame(new Point3d_GL(x, y, z), e, 0);
         }
 
@@ -3372,7 +3380,7 @@ namespace tcp_to_udp
 
     }
 
-    public class StepperFrame
+    public partial class StepperFrame
     {
 
         public Point3d_GL p_xyz;   //  mm

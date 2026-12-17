@@ -26,7 +26,7 @@ using Windows.Media.Protection.PlayReady;
 
 namespace tcp_to_udp
 {
-    class Udp_to_tcp
+    partial class Udp_to_tcp
     {
 
         private static bool[] _isStreaming = new bool[3];
@@ -109,8 +109,19 @@ namespace tcp_to_udp
             udp_addres_1 = new IPEndPoint(IPAddress.Parse(ip1), port_udp1);
             udp_client1.Connect(udp_addres_1);
 
-            // Fabion: одна плата (Octopus, NUM_BOARD 1). Плата 2 не используется.
+            // Мембранный принтер: плата 2 (NUM_BOARD 2) — стол A/B, головки 4–6
             udp_client2 = null;
+            try
+            {
+                udp_client2 = new UdpClient(port_local2);
+                udp_addres_2 = new IPEndPoint(IPAddress.Parse(ip2), port_udp2);
+                udp_client2.Connect(udp_addres_2);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("Плата 2: не удалось открыть UDP-порт " + port_local2 + ": " + ex.Message);
+                udp_client2 = null;
+            }
 
 
 
@@ -213,8 +224,16 @@ namespace tcp_to_udp
                     }
                     else if (command.Contains("num2"))
                     {
-                        // Fabion: платы 2 нет — иначе очередь commands2 никогда не опустеет и шлюз встанет
-                        Console.WriteLine("Плата 2 отсутствует, команда пропущена: " + command);
+                        // Плата 2 не на связи — команду не ставим в очередь, иначе commands2 не опустеет
+                        // и шлюз встанет (печать выбранными головками 1–3 при этом идёт)
+                        if (!printer.board2_active)
+                        {
+                            Console.WriteLine("Плата 2 не на связи, команда пропущена: " + command);
+                            continue;
+                        }
+                        var com_board = command.Replace("num2", "").Trim();
+                        commands2.Add(new Command(command_counter2, com_board));
+                        command_counter2++;
                     }
                     else if (command.Contains("main"))
                     {
@@ -229,6 +248,7 @@ namespace tcp_to_udp
             
 
             var com_board = command.Replace("main", "").Trim();
+            if (membrane_exec(com_board)) return;      // мембранный принтер: M620–M622, M631, M639, M650–M653, M700
             if (command.Contains("M590") || command.Contains("M591"))
             {
 
@@ -423,73 +443,7 @@ namespace tcp_to_udp
             }
 
 
-            //---------------- Fabion: шприцы ----------------
-            // M620 n — сделать активным шприц n (0..2): поднять Z текущего шприца в парковку,
-            //          дальше программы ведут Z и E шприца n.
-            // M621   — поднять в парковку все три Z.
-            // M622 n — поднять в парковку Z шприца n.
-            else if (command.Contains("M620"))
-            {
-                var tool_dest = val_from_command(com_board);
-                if (tool_dest < 0 || tool_dest >= StepperPrinter.TOOLS_COUNT)
-                {
-                    Console.WriteLine("M620: нет шприца " + tool_dest);
-                    return;
-                }
-                var prog_cur = new List<StepperFrame>();
-                if (tool_dest != printer.tool_active)
-                    prog_cur.Add(park_z_frame(printer.tool_active, true));
-                printer.tool_active = tool_dest;
-                printer.set_all_pos(printer.all_pos);
-                printer.cur_frame = printer.solve_fk(printer.cur_pos);
-                printer.cur_frame.p_xyz.z -= printer.comp_off_bed(printer.cur_frame.p_xyz);
-                prog_cur.Add(new StepperFrame(1, 588, "K" + printer.z_motor() + " L" + printer.e_motor(), false));
-                printer.cur_coordinate_system = printer.dest_coordinate_system;
-                printer.offset_frame = printer.comp_offset(printer.cur_coordinate_system);
-                printer.start_alternate_prog(prog_cur.ToArray());
-                Console.WriteLine("Активный шприц: " + (tool_dest + 1));
-            }
-            else if (command.Contains("M621"))
-            {
-                var prog_cur = new List<StepperFrame>();
-                for (int t = 0; t < StepperPrinter.TOOLS_COUNT; t++)
-                    prog_cur.Add(park_z_frame(t, t == StepperPrinter.TOOLS_COUNT - 1));
-                printer.start_alternate_prog(prog_cur.ToArray());
-            }
-            else if (command.Contains("M622"))
-            {
-                var t = val_from_command(com_board);
-                if (t >= 0 && t < StepperPrinter.TOOLS_COUNT)
-                    printer.start_alternate_prog(new StepperFrame[] { park_z_frame(t, true) });
-            }
-            else if (command.Contains("M631"))//set xy_calibrate
-            {
-                if (!printer.tool_calibrated_auto[printer.tool_active])
-                {
-                    printer.cur_coordinate_system = StepperPrinter.coordinate_system.INTERNAL;
-                    //printer.offset_frame.p_xyz = new Point3d_GL(0, 0, 0);
-                    double save_dist_nossle = 10;
-                    printer.calibrate_nossle_stage_counter = 0;
-
-                    printer.calibrating_nossle = true;
-                    var prog_cur = new List<StepperFrame>();
-                    var cur_fr_dest = printer.cur_frame.clone();
-                    cur_fr_dest.vel = printer.jog_xyz_vel;
-                    prog_cur.Add(cur_fr_dest.clone());
-                    if (cur_fr_dest.p_xyz.z < printer.settins_string.calibrate_nossle_z[0] + save_dist_nossle)
-                    {
-                        cur_fr_dest.p_xyz.z += save_dist_nossle;
-                    }
-                    //add offset for different nossle    [cur_nossle]
-                    prog_cur.Add(cur_fr_dest.clone());
-                    prog_cur.Add(new StepperFrame(new Point3d_GL(printer.settins_string.calibrate_nossle_x[0], printer.settins_string.calibrate_nossle_y[0], printer.settins_string.calibrate_nossle_z[0] + save_dist_nossle), 0, printer.jog_xyz_vel));
-                    prog_cur.Add(new StepperFrame(new Point3d_GL(printer.settins_string.calibrate_nossle_x[0], printer.settins_string.calibrate_nossle_y[0], printer.settins_string.calibrate_nossle_z[0]), 0, printer.jog_xyz_vel));
-                    printer.start_alternate_prog(prog_cur.ToArray());
-                    printer.calibrate_nossle_stage_counter = 1;
-                    printer.calibrate_nossle_frames = new List<StepperFrame>();
-                    Console.WriteLine("calibrate_nossle_stage_counter: " + printer.calibrate_nossle_stage_counter);
-                }
-            }
+            // M620–M622, M631 — мембранный принтер, см. MembraneGateway.cs
             else if (command.Contains("M632"))
             {
                 var val = val_from_command(com_board);
@@ -518,17 +472,6 @@ namespace tcp_to_udp
                 var val = vals_from_command_d(com_board, 3);
                 printer.offset_nossle[printer.tool_active].p_xyz = new Point3d_GL(val[0], val[1], val[2]);
 
-            }
-            else if (command.Contains("M639"))
-            {
-                // активный шприц без движения (например, после ручной смены)
-                var val = val_from_command(com_board);
-                if (val >= 0 && val < StepperPrinter.TOOLS_COUNT)
-                {
-                    printer.tool_active = val;
-                    printer.set_all_pos(printer.all_pos);
-                    load_commands(new string[] { "num1 M588 K" + printer.z_motor() + " L" + printer.e_motor() });
-                }
             }
             else if (command.Contains("M640"))
             {
@@ -753,8 +696,8 @@ namespace tcp_to_udp
                             var frame_out = printer.cur_frame.p_xyz.Clone();
                             //frame_out.z -= printer.comp_off_bed(frame_out);
                             
-                            // Fabion: последняя цифра — активный шприц (0..2), остальные не используются
-                            var tools = "0000" + printer.tool_active;
+                            // мембранный принтер: какие головки печатают — 6 цифр
+                            var tools = printer.mask_string();
 
                             var offs_intern = printer.comp_offset(StepperPrinter.coordinate_system.INTERNAL).p_xyz;
 
@@ -765,9 +708,9 @@ namespace tcp_to_udp
                             var frame_out_tool = frame_out.Clone() - printer.comp_offset(printer.dest_coordinate_system).p_xyz;
 
                             _TCPserver1.pushBuffer(mes + " " + tools + " " + frame_out_cur.ToString() + " " + frame_out_mash.ToString() + " " + frame_out_tool.ToString() +" "+printer.cur_coordinate_system+
-                                // Fabion: машинные координаты Z1 Z2 Z3 E1 E2 E3 (мм)
-                                " " + fmt_mm(printer.motor_mm(2)) + " " + fmt_mm(printer.motor_mm(3)) + " " + fmt_mm(printer.motor_mm(4)) +
-                                " " + fmt_mm(printer.motor_mm(5)) + " " + fmt_mm(printer.motor_mm(6)) + " " + fmt_mm(printer.motor_mm(7)) + "\n");
+                                // машинные координаты Z1 Z2 Z3 E1 E2 E3 (мм)
+                                " " + fmt_mm(printer.head_z_mm(0)) + " " + fmt_mm(printer.head_z_mm(1)) + " " + fmt_mm(printer.head_z_mm(2)) +
+                                " " + fmt_mm(printer.head_e_mm(0)) + " " + fmt_mm(printer.head_e_mm(1)) + " " + fmt_mm(printer.head_e_mm(2)) + "\n");
                         }
                         //Console.WriteLine(mes);
                         // Console.WriteLine("len1: " + coms1.Count);
@@ -783,6 +726,7 @@ namespace tcp_to_udp
                                 var cur_send = (long)Convert.ToInt32(vars_from_mes[3]);
 
 
+                                membrane_board_state(1, vars_from_mes, cur_send);
                                 if (vars_from_mes[4].Length == 5)
                                 {
                                     printer.all_steps1 = Convert.ToInt32(vars_from_mes[4][0]) - 48;
@@ -812,6 +756,8 @@ namespace tcp_to_udp
                                     // Fabion: датчиков головок нет
                                 }
                                 var cur_prog_line_board = Convert.ToInt64(vars_from_mes[2]);
+                                printer.ring_write_max1 = cur_prog_line_board;
+                                printer.sync_lag = (int)Math.Clamp(printer.ring_write_max1 - printer.ring_write_max2, -100, 100);
                                 //cur position-----------------------------------------------------------------
                                 if (cur_send == 1)
                                 {
@@ -885,19 +831,16 @@ namespace tcp_to_udp
                                         {
 
                                             var cur_alternately_line_internal = printer.alternately_commands[printer.cur_alternately_line].line_number;
-                                            var printer_ready_kinem = ((cur_alternately_line_internal + printer.safe_len_send_val < cur_prog_line_board || cur_alternately_line_internal < printer.lookup_buf - printer.safe_len_send_val));// && cur_alternately_line_internal < stop_len
+                                            // кольцевые буферы обеих плат: подкачка — по отстающей
+                                            var line_board = printer.board2_active ? Math.Min(cur_prog_line_board, printer.ring_write_max2) : cur_prog_line_board;
+                                            var printer_ready_kinem = ((cur_alternately_line_internal + printer.safe_len_send_val < line_board || cur_alternately_line_internal < printer.lookup_buf - printer.safe_len_send_val));// && cur_alternately_line_internal < stop_len
 
                                             if (printer_ready_kinem || !printer.alternately_commands[printer.cur_alternately_line].kinematic)
                                             {
                                                 if (printer.alternately_commands[printer.cur_alternately_line].reset_extr) printer.abs_pos_extr = 0;
-                                                var com = printer.alternately_commands[printer.cur_alternately_line].get_command(printer);
-
-                                                //Console.WriteLine("alt: "+cur_alternately_line+"/" + alternately_commands.Count + " " + com);
-                                                //Console.WriteLine("cur: "+all_steps_kinem + " " + all_steps1 + " " + all_steps2 + " " + ring_buf_en + " " + wait_en + " " + wait_term);
-                                                //Console.WriteLine("con: " + consider_wait_all_steps_kinem + " " + consider_all_steps1 + " " + consider_all_steps2 + " " + consider_prog_done + " " + consider_wait_en + " " + consider_wait_term);
-
-                                               
-                                                load_commands(new string[] { com });
+                                                // кадр движения и команды буфера — обеим платам одной пачкой
+                                                var coms_cur = printer.alternately_commands[printer.cur_alternately_line].get_commands(printer);
+                                                load_commands(coms_cur);
 
 
                                                 printer.consider_all_steps1 = printer.alternately_commands[printer.cur_alternately_line].consider_all_steps1;
@@ -1052,178 +995,9 @@ namespace tcp_to_udp
 
 
                                 //nossle calib_handler-----------------------------------------------------------------
-                                if (printer.calibrating_nossle)
-                                {
-                                    //var commands_load = (commands1.Count == 0 && commands2.Count == 0 && _TCPserver1.buffer_out.Length == 0 && ring_buf_en == 0);
-                                    //var printer_work = (all_steps1 == 1 || all_steps2 == 1);
-
-                                    if(commands_load && !printer_work)
-                                    { //----CALIBR_X------------------------------------------------------------------------------------
-                                        if (printer.calibrate_nossle_stage_counter == 1  && printer.prog_state == StepperPrinter.programm_state.STOP)
-                                        {
-                                            var prog_cur = new List<StepperFrame>();
-                                            prog_cur.Add(new StepperFrame(1, 589, "A1", false));
-                                            prog_cur.Add(printer.cur_frame.clone());
-                                            prog_cur.Add(new StepperFrame(new Point3d_GL(printer.settins_string.calibrate_nossle_x[1], printer.settins_string.calibrate_nossle_y[1], printer.settins_string.calibrate_nossle_z[1]), 0, printer.calibr_vel));
-                                            printer.start_alternate_prog(prog_cur.ToArray());
-                                            printer.calibrate_nossle_stage_counter = 2;
-
-                                            Console.WriteLine("calibrate_nossle_stage_counter: " + printer.calibrate_nossle_stage_counter);
-
-                                        }
-
-                                        if (printer.calibrate_nossle_stage_counter == 2 && printer.calibr_x == 2)
-                                        {
-                                            printer.calibrate_nossle_frames.Add(printer.cur_frame.clone());
-                                            var prog_cur = new List<StepperFrame>();
-                                            prog_cur.Add(new StepperFrame(1, 589, "A0", false));
-                                            prog_cur.Add(printer.cur_frame.clone());
-                                            prog_cur.Add(new StepperFrame(new Point3d_GL(printer.settins_string.calibrate_nossle_x[1], printer.settins_string.calibrate_nossle_y[1], printer.settins_string.calibrate_nossle_z[1]), 0, printer.jog_xyz_vel));
-                                            printer.start_alternate_prog(prog_cur.ToArray());
-                                            printer.calibrate_nossle_stage_counter = 3;
-                                            Console.WriteLine("calibrate_nossle_stage_counter: " + printer.calibrate_nossle_stage_counter);
-                                        }
-
-
-                                        if (printer.calibrate_nossle_stage_counter == 3 && printer.prog_state == StepperPrinter.programm_state.STOP)// &&prog_state == programm_state.STOP && prog_done == 1
-                                        {
-                                            //calibrate_nossle_frames.Add(cur_frame.clone());
-                                            var prog_cur = new List<StepperFrame>();
-                                            prog_cur.Add(new StepperFrame(1, 589, "A1", false));
-                                            prog_cur.Add(printer.cur_frame.clone());
-                                            prog_cur.Add(new StepperFrame(new Point3d_GL(printer.settins_string.calibrate_nossle_x[0], printer.settins_string.calibrate_nossle_y[0], printer.settins_string.calibrate_nossle_z[0]), 0, printer.calibr_vel));
-                                            printer.start_alternate_prog(prog_cur.ToArray());
-                                            printer.calibrate_nossle_stage_counter = 4;
-                                            Console.WriteLine("calibrate_nossle_stage_counter: " + printer.calibrate_nossle_stage_counter);
-                                        }
-
-                                        if (printer.calibrate_nossle_stage_counter == 4 && printer.calibr_x == 2)
-                                        {
-                                            printer.calibrate_nossle_frames.Add(printer.cur_frame.clone());
-                                            var prog_cur = new List<StepperFrame>();
-                                            prog_cur.Add(new StepperFrame(1, 589, "A0", false));
-                                            prog_cur.Add(printer.cur_frame.clone());
-                                            prog_cur.Add(new StepperFrame(new Point3d_GL(printer.settins_string.calibrate_nossle_x[0], printer.settins_string.calibrate_nossle_y[0], printer.settins_string.calibrate_nossle_z[0]), 0, printer.jog_xyz_vel));
-                                            //prog_cur.Add(new StepperFrame((calibrate_nossle_frames[0].p_xyz + calibrate_nossle_frames[1].p_xyz)/2, 0, calibr_vel));
-                                            printer.start_alternate_prog(prog_cur.ToArray());
-                                            printer.calibrate_nossle_stage_counter = 5;
-                                            Console.WriteLine("calibrate_nossle_stage_counter: " + printer.calibrate_nossle_stage_counter);
-                                        }
-
-
-
-                                        //----CALIBR_Y------------------------------------------------------------------------------------
-
-                                        if (printer.calibrate_nossle_stage_counter == 5 && printer.prog_state == StepperPrinter.programm_state.STOP)
-                                        {
-                                            var prog_cur = new List<StepperFrame>();
-                                            prog_cur.Add(new StepperFrame(1, 589, "B1", false));
-                                            prog_cur.Add(printer.cur_frame.clone());
-                                            prog_cur.Add(new StepperFrame(new Point3d_GL(printer.settins_string.calibrate_nossle_x[2], printer.settins_string.calibrate_nossle_y[2], printer.settins_string.calibrate_nossle_z[2]), 0, printer.calibr_vel));
-                                            printer.start_alternate_prog(prog_cur.ToArray());
-                                            printer.calibrate_nossle_stage_counter = 6;
-                                            Console.WriteLine("calibrate_nossle_stage_counter: " + printer.calibrate_nossle_stage_counter);
-
-                                        }
-
-                                        if (printer.calibrate_nossle_stage_counter == 6 && printer.calibr_y == 2)
-                                        {
-                                            printer.calibrate_nossle_frames.Add(printer.cur_frame.clone());
-                                            var prog_cur = new List<StepperFrame>();
-                                            prog_cur.Add(new StepperFrame(1, 589, "B0", false));
-                                            prog_cur.Add(printer.cur_frame.clone());
-                                            prog_cur.Add(new StepperFrame(new Point3d_GL(printer.settins_string.calibrate_nossle_x[2], printer.settins_string.calibrate_nossle_y[2], printer.settins_string.calibrate_nossle_z[2]), 0, printer.jog_xyz_vel));
-                                            printer.start_alternate_prog(prog_cur.ToArray());
-                                            printer.calibrate_nossle_stage_counter = 7;
-                                            Console.WriteLine("calibrate_nossle_stage_counter: " + printer.calibrate_nossle_stage_counter);
-                                        }
-
-
-                                        if (printer.calibrate_nossle_stage_counter == 7 && printer.prog_state == StepperPrinter.programm_state.STOP)
-                                        {
-                                            //calibrate_nossle_frames.Add(cur_frame.clone());
-                                            var prog_cur = new List<StepperFrame>();
-                                            prog_cur.Add(new StepperFrame(1, 589, "B1", false));
-                                            prog_cur.Add(printer.cur_frame.clone());
-                                            prog_cur.Add(new StepperFrame(new Point3d_GL(printer.settins_string.calibrate_nossle_x[0], printer.settins_string.calibrate_nossle_y[0], printer.settins_string.calibrate_nossle_z[0]), 0, printer.calibr_vel));
-                                            printer.start_alternate_prog(prog_cur.ToArray());
-                                            printer.calibrate_nossle_stage_counter = 8;
-                                            Console.WriteLine("calibrate_nossle_stage_counter: " + printer.calibrate_nossle_stage_counter);
-                                        }
-
-                                        if (printer.calibrate_nossle_stage_counter == 8 && printer.calibr_y == 2)
-                                        {
-                                            printer.calibrate_nossle_frames.Add(printer.cur_frame.clone());
-                                            var prog_cur = new List<StepperFrame>();
-                                            prog_cur.Add(new StepperFrame(1, 589, "B0", false));
-                                            prog_cur.Add(printer.cur_frame.clone());
-                                            var fr_z_cal = new StepperFrame((printer.calibrate_nossle_frames[2].p_xyz + printer.calibrate_nossle_frames[3].p_xyz) / 2, 0, printer.jog_xyz_vel);
-                                            printer.calibrate_nossle_frames.Add(fr_z_cal.clone());
-                                            fr_z_cal.p_xyz.z += 15;
-                                            //prog_cur.Add(new StepperFrame(new Point3d_GL(settins_string.calibrate_nossle_x[0], settins_string.calibrate_nossle_y[0], settins_string.calibrate_nossle_z[0]), 0, jog_xyz_vel));
-                                            prog_cur.Add(fr_z_cal.clone());
-                                            printer.start_alternate_prog(prog_cur.ToArray());
-
-
-                                            printer.calibrate_nossle_stage_counter = 9;
-                                            Console.WriteLine("calibrate_nossle_stage_counter: " + printer.calibrate_nossle_stage_counter);
-                                        }
-
-
-                                        //----CALIBR_Z------------------------------------------------------------------------------------
-
-                                        if (printer.calibrate_nossle_stage_counter == 9 && printer.prog_state == StepperPrinter.programm_state.STOP)
-                                        {
-                                            var prog_cur = new List<StepperFrame>();
-                                            prog_cur.Add(new StepperFrame(1, 589, "C1", false));
-                                            prog_cur.Add(printer.cur_frame.clone());
-                                            prog_cur.Add(new StepperFrame(printer.calibrate_nossle_frames[printer.calibrate_nossle_frames.Count - 1].p_xyz, 0, printer.calibr_vel));
-                                            printer.start_alternate_prog(prog_cur.ToArray());
-                                            printer.calibrate_nossle_stage_counter = 10;
-                                            Console.WriteLine("calibrate_nossle_stage_counter: " + printer.calibrate_nossle_stage_counter);
-
-                                        }
-
-                                        if (printer.calibrate_nossle_stage_counter == 10 && printer.calibr_z == 2)
-                                        {
-                                            printer.calibrate_nossle_frames.Add(printer.cur_frame.clone());
-                                            var prog_cur = new List<StepperFrame>();
-                                            prog_cur.Add(new StepperFrame(1, 589, "C0", false));
-                                            var cur_fr_dz = printer.cur_frame.p_xyz.Clone();
-                                            cur_fr_dz.z += 30;
-                                            prog_cur.Add(printer.cur_frame.clone());
-                                            prog_cur.Add(new StepperFrame(cur_fr_dz, 0, printer.jog_xyz_vel));
-
-                                            var fr_x_cal = (printer.calibrate_nossle_frames[0].p_xyz + printer.calibrate_nossle_frames[1].p_xyz) / 2;
-                                            var fr_y_cal = (printer.calibrate_nossle_frames[2].p_xyz + printer.calibrate_nossle_frames[3].p_xyz) / 2;
-                                            printer.offset_nossle[printer.tool_active].p_xyz.x = fr_x_cal.x;
-                                            printer.offset_nossle[printer.tool_active].p_xyz.y = fr_y_cal.y;
-                                            printer.offset_nossle[printer.tool_active].p_xyz.z = printer.cur_frame.p_xyz.z;
-                                            printer.tool_calibrated_auto[printer.tool_active] = true;
-                                            printer.start_alternate_prog(prog_cur.ToArray());
-                                            printer.calibrating_nossle = false;
-                                            printer.cur_coordinate_system = printer.dest_coordinate_system;
-                                            printer.offset_frame = printer.comp_offset(printer.cur_coordinate_system);
-
-                                            Console.WriteLine("calibrate done");
-                                        }
-
-
-
-
-
-
-                                        /*if (calibrate_nossle_stage_counter >1 && prog_state == programm_state.STOP)
-                                        {
-                                            Console.WriteLine("calibrate failed stage_counter == "+ calibrate_nossle_stage_counter);
-
-                                            calibrating_nossle = false;
-                                        }*/
-
-                                    }
-
-
-                                }
+                                // мембранный принтер: калибровка высот сопел лазером (MembraneGateway.cs)
+                                board2_check();
+                                membrane_calib_step(commands_load, printer_work);
 
 
                             }
@@ -1279,6 +1053,7 @@ namespace tcp_to_udp
 
 
                         var res = udp_client2.Receive(ref udp_addres_2);
+                        board2_seen();
 
                         long dtime = DateTime.Now.Ticks - last_time_2;
                         last_time_2 = DateTime.Now.Ticks;
@@ -1306,10 +1081,16 @@ namespace tcp_to_udp
                                     var cur_send = (long)Convert.ToInt32(vars_from_mes[3]);
                                     if (vars_from_mes[4].Length == 5)
                                     {
-                                        //Console.WriteLine("2:" + vars_from_mes[4]);
-                                        //wait_term = Convert.ToInt32(vars_from_mes[4][3]) - 48;
-                                        printer.wait_term = Convert.ToInt32(vars_from_mes[4][4]) - 48;
+                                        // нагрев стола — на плате 1, поэтому wait_term платы 2 не берём
                                         printer.all_steps2 = Convert.ToInt32(vars_from_mes[4][0]) - 48;
+                                    }
+                                    printer.ring_write_max2 = Convert.ToInt64(vars_from_mes[2]);
+                                    membrane_board_state(2, vars_from_mes, cur_send);
+                                    if (cur_send == 1 && vars_from_mes.Length >= 13)
+                                    {
+                                        var poses2 = new long[8];
+                                        for (int i = 0; i < 8; i++) poses2[i] = Convert.ToInt64(vars_from_mes[5 + i]);
+                                        printer.set_all_pos2(poses2);
                                     }
                                     
 
@@ -1321,7 +1102,8 @@ namespace tcp_to_udp
                             }
                             if (_TCPserver1.connected)
                             {
-                                _TCPserver1.pushBuffer(mes);
+                                // хвост для пульта: стол A B (°), Z4 Z5 Z6, E4 E5 E6 (мм)
+                                _TCPserver1.pushBuffer(mes.TrimEnd('\n', '\r', ' ') + " " + board2_tail() + "\n");
                             }
 
                             if (commands2.Count > 0 && !mes.Contains('M') && !mes.Contains('N'))
@@ -1389,7 +1171,7 @@ namespace tcp_to_udp
             printer.settins_string = st;
             st.apply_planner_settings();
 
-            // Fabion: одна плата, 8 моторов: 0 X, 1 Y, 2..4 Z1..Z3, 5..7 E1..E3
+            // Плата 1: 0 X, 1 Y, 2..4 Z1..Z3, 5..7 E1..E3 (номера головок — head_z_motor / head_e_motor)
             for (int i = 0; i < st.motors_count1; i++)
             {
                 _TCPserver1.pushBuffer_in("num1 M587" +
@@ -1411,8 +1193,11 @@ namespace tcp_to_udp
                     " Z0" +
                     "\n");
             }
-            // активный шприц в буфере платы
-            _TCPserver1.pushBuffer_in("num1 M588 K" + printer.z_motor() + " L" + printer.e_motor() + "\n");
+            send_board2_settings();             // плата 2 (повторно — когда выйдет на связь)
+            printer.table_vel = st.table_vel;
+            printer.update_head_offsets();
+            // маски кольцевых буферов по выбранным головкам
+            _TCPserver1.pushBuffer_in("num1 M588 K" + printer.z_mask_of(1, printer.print_mask) + " L" + printer.e_mask_of(1, printer.print_mask) + "\n");
             save_obj("settings_printer.json", st);
         }
 
@@ -1682,10 +1467,24 @@ namespace tcp_to_udp
         public int[] soft_max_pos1;
         public int[] soft_min_pos1;
 
-        public int motors_count2 = 0;   // Fabion: платы 2 нет
+        public int motors_count2 = 8;   // мембранный принтер: плата 2 — стол A, B, Z4–Z6, E4–E6
 
-        // Fabion: высота парковки Z1..Z3 (машинные мм) — куда поднимается неактивный шприц
+        // высота парковки Z1..Z6 (машинные мм) — куда поднимается невыбранная головка
         public double[] z_park_mm;
+
+        //---------------- мембранный принтер: головки ----------------
+        // моторы Z и E головок 1..6 на их платах (головки 1–3 — плата 1, 4–6 — плата 2)
+        public int[] head_z_motor;
+        public int[] head_e_motor;
+        // где сопло головки относительно сопла головки 1 на каретке (X, Y), мм
+        public double[] head_pitch_x;
+        public double[] head_pitch_y;
+        // калибровка лазером: машинная Z, при которой сопло перекрывает луч; ok — значение есть
+        public double[] nozzle_z_hit;
+        public bool[] nozzle_hit_ok;
+        public double calib_vel = 1.0;          // скорость поиска луча, мм/с (головки 1–3)
+        public double calib_vel_board2 = 0.3;   // головки 4–6: плату 2 останавливает шлюз по сети — медленнее
+        public double table_vel = 20;           // поворот стола по умолчанию, °/с
 
         public double[] a_max2;
         public double[] v_def2;
@@ -1804,7 +1603,44 @@ namespace tcp_to_udp
             end_inv1 = I(end_inv1, 0); motor_dir1 = I(motor_dir1, 1); steps_per_mm1 = I(steps_per_mm1, 100);
             home_dir1 = I(home_dir1, 1); home_pos1 = I(home_pos1, 0);
             soft_min_pos1 = I(soft_min_pos1, 0); soft_max_pos1 = I(soft_max_pos1, 100000);
-            if (z_park_mm == null || z_park_mm.Length < 3) z_park_mm = new double[] { 0, 0, 0 };
+            // плата 2 (в файлах Fabion motors_count2 = 0)
+            if (motors_count2 < 8) motors_count2 = 8;
+            int n2 = motors_count2;
+            double[] D2(double[] a, double v) { if (a != null && a.Length >= n2) return a; var r = new double[n2]; for (int i = 0; i < n2; i++) r[i] = (a != null && i < a.Length) ? a[i] : v; return r; }
+            int[] I2(int[] a, int v) { if (a != null && a.Length >= n2) return a; var r = new int[n2]; for (int i = 0; i < n2; i++) r[i] = (a != null && i < a.Length) ? a[i] : v; return r; }
+            a_max2 = D2(a_max2, 2); v_def2 = D2(v_def2, 2);
+            end_inv2 = I2(end_inv2, 0); motor_dir2 = I2(motor_dir2, 1); steps_per_mm2 = I2(steps_per_mm2, 100);
+            home_dir2 = I2(home_dir2, 1); home_pos2 = I2(home_pos2, 0);
+            soft_min_pos2 = I2(soft_min_pos2, 0); soft_max_pos2 = I2(soft_max_pos2, 100000);
+            // головки 1..6
+            const int H = 6;
+            double[] DH(double[] a, double v) { if (a != null && a.Length >= H) return a; var r = new double[H]; for (int i = 0; i < H; i++) r[i] = (a != null && i < a.Length) ? a[i] : v; return r; }
+            int[] IH(int[] a, Func<int, int> v) { if (a != null && a.Length >= H) return a; var r = new int[H]; for (int i = 0; i < H; i++) r[i] = (a != null && i < a.Length) ? a[i] : v(i); return r; }
+            head_z_motor = IH(head_z_motor, i => 2 + i % 3);
+            head_e_motor = IH(head_e_motor, i => 5 + i % 3);
+            // парковка, если не задана: на 2 мм ниже программного максимума Z (Z базируется вверх)
+            int park_given = z_park_mm == null ? 0 : z_park_mm.Length;
+            z_park_mm = DH(z_park_mm, 0);
+            for (int h = park_given; h < H; h++)
+            {
+                int zm = head_z_motor[h];
+                var smax = h < 3 ? soft_max_pos1 : soft_max_pos2;
+                var spm = h < 3 ? steps_per_mm1 : steps_per_mm2;
+                if (zm >= 0 && zm < smax.Length && zm < spm.Length && spm[zm] > 0)
+                    z_park_mm[h] = Math.Max(0, (double)smax[zm] / spm[zm] - 2);
+            }
+            head_pitch_x = DH(head_pitch_x, 0);
+            head_pitch_y = DH(head_pitch_y, 0);
+            nozzle_z_hit = DH(nozzle_z_hit, 0);
+            if (nozzle_hit_ok == null || nozzle_hit_ok.Length < H)
+            {
+                var r = new bool[H];
+                for (int i = 0; i < H; i++) r[i] = nozzle_hit_ok != null && i < nozzle_hit_ok.Length && nozzle_hit_ok[i];
+                nozzle_hit_ok = r;
+            }
+            if (calib_vel <= 0) calib_vel = 1.0;
+            if (calib_vel_board2 <= 0) calib_vel_board2 = 0.3;
+            if (table_vel <= 0) table_vel = 20;
             if (calibrate_nossle_x == null || calibrate_nossle_x.Length < 3) calibrate_nossle_x = new double[] { 0, 0, 0 };
             if (calibrate_nossle_y == null || calibrate_nossle_y.Length < 3) calibrate_nossle_y = new double[] { 0, 0, 0 };
             if (calibrate_nossle_z == null || calibrate_nossle_z.Length < 3) calibrate_nossle_z = new double[] { 0, 0, 0 };
