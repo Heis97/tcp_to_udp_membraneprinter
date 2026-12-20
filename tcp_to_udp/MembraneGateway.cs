@@ -15,7 +15,16 @@ namespace tcp_to_udp
     //   M651 <n> <dz>    — задать поправку Z головки n вручную, мм (относительно опорной — обычно головки 1)
     //   M652             — прислать поправки строкой «off dz1 … dz6 <маска откалиброванных>»
     //   M700             — стоп: программа, калибровка, обе платы
-    // Плата 2: 192.168.10.211:52100 (прошивка NUM_BOARD 2), ответы — на порт 50001 этого ПК.
+    //   M623             — базирование обеих плат (все Z, затем X, Y и стол)
+    //   M624 <0..5>      — захват шприца головки: каретка поршня едет до концевика штока, серво зажимает (делает плата)
+    //   M625 <0..5> <v>  — серво головки: 1 — зажать, 0 — открыть (положения servo_close_pos / servo_open_pos);
+    //                      головка -1 — все шесть. Серво двигаются по одному с паузой servo_gap_ms
+    //   M626 [0..5]      — базирование каретки поршня головки (без номера — всех выбранных)
+    //   M653 <мм> | W | A — стол (оба мотора платы 2 вместе): в положение, мм; W — рабочее, A — убрать
+    //   M654             — базирование стола (оба мотора, каждый до своего концевика)
+    //   M655 <1|0>       — прижим поворотного стола: 1 — прижать, 0 — отпустить (серво 3 и 4 платы 2, по одному)
+    // Плата 1 (num1, «R»): 192.168.10.212:52000 — X, Y, головки 4–6, лазер.
+    // Плата 2 (num2, «L»): 192.168.10.211:52100 — стол, головки 1–3; ответы — на порт 50001 этого ПК.
     partial class Udp_to_tcp
     {
         string ip2 = "192.168.10.211";
@@ -57,7 +66,7 @@ namespace tcp_to_udp
                 printer.board2_active = false;
                 commands2.Clear();                    // иначе очередь не опустеет и шлюз встанет
                 initing2 = false;
-                Console.WriteLine("Плата 2 не отвечает — работаю без неё (головки 4–6 и стол недоступны)");
+                Console.WriteLine("Плата 2 не отвечает — работаю без неё (головки 1–3 и стол недоступны)");
             }
         }
 
@@ -75,12 +84,89 @@ namespace tcp_to_udp
                     " D" + st.motor_dir2[i] +
                     " R" + st.steps_per_mm2[i] +
                     " K" + st.home_dir2[i] });
-                load_commands(new[] { "num2 M587 I" + i + " X" + st.soft_min_pos2[i] + " Y" + st.soft_max_pos2[i] + " Z0" });
+                load_commands(new[] { "num2 M587 I" + i + " X" + st.soft_min_pos2[i] + " Y" + st.soft_max_pos2[i] +
+                    " Z" + (i < st.soft_en2.Length && st.soft_en2[i] != 0 ? 1 : 0) });
             }
             load_commands(new[] { "num2 M588 K" + printer.z_mask_of(2, printer.print_mask) + " L" + printer.e_mask_of(2, printer.print_mask) });
+            foreach (var c in servo_setting_commands(2)) load_commands(new[] { c });
+            load_commands(new[] { "num2 M589 J" + (st.syr_end_trig_level != 0 ? 1 : 0) });
         }
 
-        // хвост строки st2 для пульта: A B Z4 Z5 Z6 E4 E5 E6
+        // положения серво захвата (закрыто/открыто) для головок платы board: M587 I<серво> U<закр> O<откр>
+        List<string> servo_setting_commands(int board)
+        {
+            var st = printer.settins_string!;
+            var res = new List<string>();
+            for (int h = 0; h < StepperPrinter.HEADS; h++)
+            {
+                if (StepperPrinter.head_board(h) != board) continue;
+                res.Add("num" + board + " M587 I" + StepperPrinter.head_servo(h) + " U" + st.servo_close_pos[h] + " O" + st.servo_open_pos[h]);
+            }
+            if (board == 2)   // серво прижима стола — серво 3 и 4 платы 2
+                for (int k = 0; k < 2; k++)
+                    res.Add("num2 M587 I" + (3 + k) + " U" + st.table_clamp_close_pos[k] + " O" + st.table_clamp_open_pos[k]);
+            return res;
+        }
+
+        // плата 1 — при загрузке настроек (плата 2 — в send_board2_settings, когда выйдет на связь)
+        void send_servo_settings()
+        {
+            foreach (var c in servo_setting_commands(1)) _TCPserver1.pushBuffer_in(c + "\n");
+        }
+
+        //---------------- сервоприводы по одному ----------------
+        // SG90 при старте тянут заметный ток: команды серво уходят с паузой servo_gap_ms
+        readonly Queue<string> servo_queue = new Queue<string>();
+        long servo_next_ticks = 0;
+
+        void queue_servo(int h, bool close)
+        {
+            var b = StepperPrinter.head_board(h);
+            if (b == 2 && !printer.board2_active) { Console.WriteLine("Серво головки " + (h + 1) + ": плата 2 не на связи"); return; }
+            servo_queue.Enqueue("num" + b + " M577 I" + StepperPrinter.head_servo(h) + (close ? " U" : " O"));
+        }
+
+        void servo_queue_step()
+        {
+            if (servo_queue.Count == 0 || DateTime.Now.Ticks < servo_next_ticks) return;
+            load_commands(new[] { servo_queue.Dequeue() });
+            var gap = printer.settins_string?.servo_gap_ms ?? 400;
+            servo_next_ticks = DateTime.Now.Ticks + gap * TimeSpan.TicksPerMillisecond;
+        }
+
+        //---------------- стол: два мотора платы 2 вместе ----------------
+        void table_goto(double mm)
+        {
+            if (!printer.board2_active) { Console.WriteLine("Стол: плата 2 не на связи"); return; }
+            var v = printer.settins_string?.table_vel ?? 20;
+            var p = inv(mm);
+            var prog = new List<StepperFrame>
+            {
+                new StepperFrame(2, 587, "I0 M" + inv(v), false, 0),
+                new StepperFrame(2, 587, "I1 M" + inv(v), false, 0),
+                new StepperFrame(2, 587, "I0 P" + p, false, 0),
+                new StepperFrame(2, 587, "I1 P" + p, false, 0),
+                new StepperFrame(0, 1, 1, 0, 0, 0)          // ждать оба мотора
+            };
+            printer.start_alternate_prog(prog.ToArray());
+            Console.WriteLine("Стол: в положение " + p + " мм");
+        }
+
+        void table_home()
+        {
+            if (!printer.board2_active) { Console.WriteLine("Стол: плата 2 не на связи"); return; }
+            var prog = new List<StepperFrame>
+            {
+                new StepperFrame(2, 587, "I0 H", false, 0),
+                new StepperFrame(2, 587, "I1 H", false, 0),
+                new StepperFrame(0, 1, 1, 0, 0, 0)
+            };
+            printer.start_alternate_prog(prog.ToArray());
+            Console.WriteLine("Стол: базирование");
+        }
+
+        // хвост строки st2 для пульта: A B Z4 Z5 Z6 E4 E5 E6 (A, B — два мотора стола, мм; головки — по номерам,
+        // их положение шлюз берёт с той платы, где головка стоит)
         string board2_tail()
         {
             var v = new List<string> { inv(printer.motor_mm2(0)), inv(printer.motor_mm2(1)) };
@@ -165,6 +251,72 @@ namespace tcp_to_udp
                 case "M652":
                     push_offsets();
                     return true;
+                case "M623":
+                    {
+                        var prog = new List<StepperFrame> { new StepperFrame(1, 589, "X12", false, 0) };
+                        if (printer.board2_active) prog.Add(new StepperFrame(2, 589, "X12", false, 0));
+                        prog.Add(new StepperFrame(0, 1, printer.board2_active ? 1 : 0, 0, 0, 0));
+                        printer.start_alternate_prog(prog.ToArray());
+                        Console.WriteLine("M623: базирование обеих плат");
+                        return true;
+                    }
+                case "M624":
+                    {
+                        var h = iarg(1, -1);
+                        if (h < 0 || h >= StepperPrinter.HEADS) return true;
+                        var b = StepperPrinter.head_board(h);
+                        if (b == 2 && !printer.board2_active) { Console.WriteLine("M624: плата 2 не на связи"); return true; }
+                        load_commands(new[] { "num" + b + " M587 I" + printer.e_motor(h) + " J" });
+                        Console.WriteLine("M624: захват шприца головки " + (h + 1));
+                        return true;
+                    }
+                case "M625":
+                    {
+                        var h = iarg(1, -2);
+                        var close = iarg(2, 0) != 0;
+                        if (h == -1) for (int k = 0; k < StepperPrinter.HEADS; k++) queue_servo(k, close);
+                        else if (h >= 0 && h < StepperPrinter.HEADS) queue_servo(h, close);
+                        return true;
+                    }
+                case "M626":
+                    {
+                        var h = iarg(1, -1);
+                        var heads = h >= 0 && h < StepperPrinter.HEADS ? new[] { h }
+                            : Enumerable.Range(0, StepperPrinter.HEADS).Where(printer.head_selected).ToArray();
+                        var prog = new List<StepperFrame>();
+                        foreach (var k in heads)
+                        {
+                            var b = StepperPrinter.head_board(k);
+                            if (b == 2 && !printer.board2_active) continue;
+                            prog.Add(new StepperFrame(b, 587, "I" + printer.e_motor(k) + " H", false, 0));
+                        }
+                        if (prog.Count == 0) return true;
+                        prog.Add(new StepperFrame(0, 1, printer.board2_active ? 1 : 0, 0, 0, 0));
+                        printer.start_alternate_prog(prog.ToArray());
+                        Console.WriteLine("M626: базирование поршней головок " + string.Join(", ", heads.Select(k => (k + 1).ToString())));
+                        return true;
+                    }
+                case "M653":
+                    {
+                        var st = printer.settins_string;
+                        var a = parts.Length > 1 ? parts[1].ToUpperInvariant() : "";
+                        if (st == null) return true;
+                        if (a == "W") table_goto(st.table_work_mm);
+                        else if (a == "A") table_goto(st.table_away_mm);
+                        else if (parts.Length > 1) table_goto(darg(1));
+                        return true;
+                    }
+                case "M654":
+                    table_home();
+                    return true;
+                case "M655":
+                    {
+                        if (!printer.board2_active) { Console.WriteLine("M655: плата 2 не на связи"); return true; }
+                        var close = iarg(1, 1) != 0;
+                        for (int k = 0; k < 2; k++) servo_queue.Enqueue("num2 M577 I" + (3 + k) + (close ? " U" : " O"));
+                        Console.WriteLine("M655: стол " + (close ? "прижат" : "отпущен"));
+                        return true;
+                    }
                 case "M700":
                     printer.prog_state = StepperPrinter.programm_state.STOP;
                     load_commands(new[] { "num1 M589 S" });

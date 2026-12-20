@@ -83,9 +83,9 @@ namespace tcp_to_udp
 
 
 
-        
 
-        
+
+
 
 
         StepperPrinter printer = new StepperPrinter();
@@ -167,26 +167,26 @@ namespace tcp_to_udp
                 string? input = Console.ReadLine();
                 if (input != null)
                 {
-                    _TCPserver1.pushBuffer_in(input +"\n");
+                    _TCPserver1.pushBuffer_in(input + "\n");
                     //Console.WriteLine(input);
-                }              
-            } 
+                }
+            }
         }
 
-        
+
 
         public static void show_delta_table(double[,,] table)
         {
-            var im = new Image<Gray,byte>(table.GetLength(0), table.GetLength(1));
+            var im = new Image<Gray, byte>(table.GetLength(0), table.GetLength(1));
             for (int i = 0; i < im.Width; i++)
             {
                 for (int j = 0; j < im.Height; j++)
                 {
-                    if(table[i, j, 0]!=0)
+                    if (table[i, j, 0] != 0)
                     {
                         im.Data[i, j, 0] = 255;
                     }
-                    
+
                 }
             }
             CvInvoke.Imshow("table", im);
@@ -194,18 +194,18 @@ namespace tcp_to_udp
         }
 
 
-        
-
-        
-
-        
 
 
-        
 
-        
 
-        
+
+
+
+
+
+
+
+
 
 
         public void load_commands(string[] coms)
@@ -243,12 +243,60 @@ namespace tcp_to_udp
             }
         }
 
+        // Fabion: точка лазерной калибровки k (0..2) для АКТИВНОГО шприца.
+        // Головы стоят в разных местах, поэтому к общим точкам calibrate_nossle_x/y/z[k]
+        // прибавляется смещение этой головы calibrate_nossles_offset_x/y/z[шприц] (мм, машинные координаты).
+        Point3d_GL calib_point(int k, double dz = 0)
+        {
+            var st = printer.settins_string;
+            int t = printer.tool_active;
+            double ox = t < st.calibrate_nossles_offset_x.Length ? st.calibrate_nossles_offset_x[t] : 0;
+            double oy = t < st.calibrate_nossles_offset_y.Length ? st.calibrate_nossles_offset_y[t] : 0;
+            double oz = t < st.calibrate_nossles_offset_z.Length ? st.calibrate_nossles_offset_z[t] : 0;
+            return new Point3d_GL(st.calibrate_nossle_x[k] + ox, st.calibrate_nossle_y[k] + oy, st.calibrate_nossle_z[k] + oz + dz);
+        }
+
+        // скорости лазерной калибровки из settings_printer.json, мм/с
+        double calib_vel_fast() { var v = printer.settins_string.laser_calibr_vel_fast; return v > 0 ? v : printer.jog_xyz_vel; }
+        double calib_vel_slow() { var v = printer.settins_string.laser_calibr_vel_slow; return v > 0 ? v : printer.calibr_vel; }
+
+        int calib_retry_x, calib_retry_y, calib_retry_z;
+        DateTime calib_nohit_since = DateTime.MinValue;
+        // Проверка пары краёв луча: расстояние между ними — ширина сопла + луча. Ложное срабатывание лазера
+        // делает его больше. true — годится; false — повторить (или калибровка прервана после всех попыток).
+        bool calib_edges_ok(string axis, double width, ref int retries)
+        {
+            double max_w = printer.settins_string.laser_calibr_max_width > 0 ? printer.settins_string.laser_calibr_max_width : 3;
+            if (width <= max_w) return true;
+            Console.WriteLine("калибровка " + axis + ": края луча слишком далеко друг от друга (" + width.ToString("F3") + " мм > " + max_w + "), похоже на ложное срабатывание");
+            if (++retries > Math.Max(0, printer.settins_string.laser_calibr_retries))
+                reset_nossle_calibration(axis + " не удалось после " + retries + " попыток");
+            return false;
+        }
+
+        // Сброс состояния лазерной калибровки: при остановке и перед каждым новым запуском.
+        // Иначе на плате остаются включённые флаги поиска (A/B/C), а у шлюза — счётчик этапа и
+        // старые флаги «луч найден» (=2), и следующая калибровка проскакивает этапы.
+        void reset_nossle_calibration(string reason)
+        {
+            if (printer.calibrating_nossle || printer.calibrate_nossle_stage_counter != 0)
+                Console.WriteLine("калибровка сопла сброшена (" + reason + "), этап был " + printer.calibrate_nossle_stage_counter);
+            printer.calibrating_nossle = false;
+            printer.calibrate_nossle_stage_counter = 0;
+            printer.calibrate_nossle_frames = new List<StepperFrame>();
+            calib_retry_x = calib_retry_y = calib_retry_z = 0;
+            printer.calibr_x = 0; printer.calibr_y = 0; printer.calibr_z = 0;   // до прихода новой телеметрии
+            _TCPserver1.pushBuffer_in("num1 M589 A0 B0 C0" + "\n");            // выключить поиск по лучам на плате
+            printer.cur_coordinate_system = printer.dest_coordinate_system;
+            printer.offset_frame = printer.comp_offset(printer.cur_coordinate_system);
+        }
+
         public void exec_main_prog(string command)
         {
-            
+
 
             var com_board = command.Replace("main", "").Trim();
-            if (membrane_exec(com_board)) return;      // мембранный принтер: M620–M622, M631, M639, M650–M653, M700
+            if (membrane_exec(com_board)) return;      // мембранный принтер: M620–M626, M631, M639, M650–M654, M700
             if (command.Contains("M590") || command.Contains("M591"))
             {
 
@@ -320,6 +368,7 @@ namespace tcp_to_udp
                     //load_commands(new string[] { "num1 M588 A0" });
                     load_commands(new string[] { "num1 M589 S" });
                     printer.prog_state = StepperPrinter.programm_state.STOP;
+                    if (printer.calibrating_nossle) reset_nossle_calibration("M597 стоп");
                 }
             }
             else if (command.Contains("M598")) // prog clear
@@ -353,7 +402,7 @@ namespace tcp_to_udp
             }
             else if (command.Contains("M612"))//set_zero
             {
-                var val = vals_from_command_d(com_board,8);
+                var val = vals_from_command_d(com_board, 8);
                 //printer.offset_zero_pos[printer.tool_active] = 
 
                 var cur_fr = printer.cur_frame.clone();
@@ -367,7 +416,7 @@ namespace tcp_to_udp
                 var z_en = val[6];
                 var e_en = val[7];
 
-                if (x_en == 1) printer.offset_zero_pos[printer.tool_active].p_xyz.x = cur_fr.p_xyz.x - x; 
+                if (x_en == 1) printer.offset_zero_pos[printer.tool_active].p_xyz.x = cur_fr.p_xyz.x - x;
                 if (y_en == 1) printer.offset_zero_pos[printer.tool_active].p_xyz.y = cur_fr.p_xyz.y - y;
                 if (z_en == 1) printer.offset_zero_pos[printer.tool_active].p_xyz.z = cur_fr.p_xyz.z - z;
 
@@ -443,11 +492,11 @@ namespace tcp_to_udp
             }
 
 
-            // M620–M622, M631 — мембранный принтер, см. MembraneGateway.cs
+            // M620–M626, M631 — мембранный принтер, см. MembraneGateway.cs
             else if (command.Contains("M632"))
             {
                 var val = val_from_command(com_board);
-                
+
 
             }
 
@@ -476,7 +525,7 @@ namespace tcp_to_udp
             else if (command.Contains("M640"))
             {
                 var val = val_from_command(com_board);
-                switch(val)
+                switch (val)
                 {
                     case 0: printer.cur_coordinate_system = StepperPrinter.coordinate_system.MANUAL; break;
                     case 1: printer.cur_coordinate_system = StepperPrinter.coordinate_system.AUTO; break;
@@ -517,9 +566,9 @@ namespace tcp_to_udp
 
             else if (command.Contains("M700"))//set all stop
             {
-                printer.prog_state =  StepperPrinter.programm_state.STOP;
+                printer.prog_state = StepperPrinter.programm_state.STOP;
                 _TCPserver1.pushBuffer_in("num1 M589 S" + "\n");
-                printer.calibrating_nossle = false;
+                if (printer.calibrating_nossle) reset_nossle_calibration("M700 стоп");
                 printer.main_alternately_commands_counter = printer.main_alternately_commands.Count + 1;
             }
 
@@ -687,7 +736,7 @@ namespace tcp_to_udp
 
                     //Console.WriteLine(DateTime.Now.Ticks);
                     var mes = Encoding.ASCII.GetString(res);
-                  //Console.WriteLine("res1: " + mes);
+                    //Console.WriteLine("res1: " + mes);
                     if (res != null)
                     {
                         if (_TCPserver1.connected)
@@ -733,7 +782,8 @@ namespace tcp_to_udp
                                     printer.all_steps_kinem = Convert.ToInt32(vars_from_mes[4][1]) - 48;
                                     printer.ring_buf_en = Convert.ToInt32(vars_from_mes[4][2]) - 48;
                                     printer.wait_en = Convert.ToInt32(vars_from_mes[4][3]) - 48;
-                                    printer.wait_term = Convert.ToInt32(vars_from_mes[4][4]) - 48;   // Fabion: нагрев на этой же плате
+                                    printer.wait_term1 = Convert.ToInt32(vars_from_mes[4][4]) - 48;   // шприц (Пельтье) на плате 1
+                                    printer.wait_term = (printer.wait_term1 == 1 || printer.wait_term2 == 1) ? 1 : 0;
 
                                     //Console.WriteLine("1:" + vars_from_mes[4]);
                                 }
@@ -743,7 +793,7 @@ namespace tcp_to_udp
 
                                     //ring_en = Convert.ToInt32(vars_from_mes[6]);
 
-                                    
+
 
                                     //ring_buf_en = Convert.ToInt32(vars_from_mes[6]);
 
@@ -820,9 +870,9 @@ namespace tcp_to_udp
                                 }*/
 
                                 //alternately work-----------------------------------------------------------------
-                                if (printer.prog_state ==  StepperPrinter.programm_state.ALTERNATELY)
+                                if (printer.prog_state == StepperPrinter.programm_state.ALTERNATELY)
                                 {
-                                    
+
                                     //Console.WriteLine("cur: "+all_steps_kinem + " " + all_steps1 + " " + all_steps2 + " " + ring_buf_en + " " + wait_en + " " + wait_term);
                                     //Console.WriteLine("con: " + consider_wait_all_steps_kinem + " " + consider_all_steps1 + " " + consider_all_steps2 + " " + consider_prog_done + " " + consider_wait_en + " " + consider_wait_term);
                                     if (commands_load && !printer_work)
@@ -852,13 +902,13 @@ namespace tcp_to_udp
                                                 //Console.WriteLine("set: " + consider_wait_all_steps_kinem + " " + consider_all_steps1 + " " + consider_all_steps2 + " " + consider_prog_done + " " + consider_wait_en + " " + consider_wait_term);
                                                 printer.cur_alternately_line++;
 
-                                                if(printer.consider_prog_done == 1)
+                                                if (printer.consider_prog_done == 1)
                                                 {
                                                     //Console.WriteLine("set onsider_prog_done==1");
                                                 }
                                                 else
                                                 {
-                                                   // Console.WriteLine("set onsider_prog_done==0");
+                                                    // Console.WriteLine("set onsider_prog_done==0");
                                                 }
                                             }
                                         }
@@ -870,8 +920,8 @@ namespace tcp_to_udp
                                             printer.prog_state = StepperPrinter.programm_state.STOP;
                                         }
                                     }
-                                        
-                                    
+
+
 
                                 }
 
@@ -887,7 +937,7 @@ namespace tcp_to_udp
                                         {
 
                                             var com = printer.main_alternately_commands[printer.main_alternately_commands_counter][0].get_command(printer);
-                                            Console.WriteLine("main:"+ printer.main_alternately_commands_counter + " " + printer.main_alternately_commands.Count + " " + com);
+                                            Console.WriteLine("main:" + printer.main_alternately_commands_counter + " " + printer.main_alternately_commands.Count + " " + com);
                                             exec_main_prog(com);
                                         }
                                         else
@@ -906,9 +956,9 @@ namespace tcp_to_udp
                                 // Fabion: калибровки дельты нет (M613 убрана), delta_calibr_en всегда false
                                 if (printer.delta_calibr_en)
                                 {
-                                var cur_delta_calib = Convert.ToInt32(vars_from_mes[8]);
-                                var cur_ring_buf_en = Convert.ToInt32(vars_from_mes[9]);
-                                var cur_homing = Convert.ToInt32(vars_from_mes[10]);
+                                    var cur_delta_calib = Convert.ToInt32(vars_from_mes[8]);
+                                    var cur_ring_buf_en = Convert.ToInt32(vars_from_mes[9]);
+                                    var cur_homing = Convert.ToInt32(vars_from_mes[10]);
 
 
 
@@ -997,6 +1047,7 @@ namespace tcp_to_udp
                                 //nossle calib_handler-----------------------------------------------------------------
                                 // мембранный принтер: калибровка высот сопел лазером (MembraneGateway.cs)
                                 board2_check();
+                                servo_queue_step();
                                 membrane_calib_step(commands_load, printer_work);
 
 
@@ -1081,8 +1132,10 @@ namespace tcp_to_udp
                                     var cur_send = (long)Convert.ToInt32(vars_from_mes[3]);
                                     if (vars_from_mes[4].Length == 5)
                                     {
-                                        // нагрев стола — на плате 1, поэтому wait_term платы 2 не берём
                                         printer.all_steps2 = Convert.ToInt32(vars_from_mes[4][0]) - 48;
+                                        // нагрев стола — на плате 2 (L): M190 ждёт её флаг
+                                        printer.wait_term2 = Convert.ToInt32(vars_from_mes[4][4]) - 48;
+                                        printer.wait_term = (printer.wait_term1 == 1 || printer.wait_term2 == 1) ? 1 : 0;
                                     }
                                     printer.ring_write_max2 = Convert.ToInt64(vars_from_mes[2]);
                                     membrane_board_state(2, vars_from_mes, cur_send);
@@ -1148,16 +1201,16 @@ namespace tcp_to_udp
                     }
 
 
-                    //Console.
-                    // if (_TCPserver1.connected) _TCPserver1.handle();
+                //Console.
+                // if (_TCPserver1.connected) _TCPserver1.handle();
 
-                    //if (com_num > 1) Console.WriteLine(com_num);
-
-                }
-
+                //if (com_num > 1) Console.WriteLine(com_num);
 
             }
-        
+
+
+        }
+
 
         public void load_settings()
         {
@@ -1166,12 +1219,14 @@ namespace tcp_to_udp
             {
                 Console.WriteLine("settings_printer.json не найден или повреждён — создаю с настройками по умолчанию");
                 st = new SettingsString();
+                st.motor_layout = SettingsString.MOTOR_LAYOUT_CUR;
             }
             st.fill_missing();
+            //st.migrate_motor_layout();
             printer.settins_string = st;
             st.apply_planner_settings();
 
-            // Плата 1: 0 X, 1 Y, 2..4 Z1..Z3, 5..7 E1..E3 (номера головок — head_z_motor / head_e_motor)
+            // Обе платы по схеме: 0 X/стол, 1 Y/стол, 2 Z, 3 E, 4 Z, 5 E, 6 Z, 7 E (головки — head_z_motor / head_e_motor)
             for (int i = 0; i < st.motors_count1; i++)
             {
                 _TCPserver1.pushBuffer_in("num1 M587" +
@@ -1186,11 +1241,12 @@ namespace tcp_to_udp
             }
             for (int i = 0; i < st.motors_count1; i++)
             {
+                // Z — мягкие концевики мотора (soft_en1): при 1 ось не двигается, пока не прошла базирование
                 _TCPserver1.pushBuffer_in("num1 M587" +
                     " I" + i +
                     " X" + st.soft_min_pos1[i] +
                     " Y" + st.soft_max_pos1[i] +
-                    " Z0" +
+                    " Z" + (i < st.soft_en1.Length && st.soft_en1[i] != 0 ? 1 : 0) +
                     "\n");
             }
             send_board2_settings();             // плата 2 (повторно — когда выйдет на связь)
@@ -1198,6 +1254,13 @@ namespace tcp_to_udp
             printer.update_head_offsets();
             // маски кольцевых буферов по выбранным головкам
             _TCPserver1.pushBuffer_in("num1 M588 K" + printer.z_mask_of(1, printer.print_mask) + " L" + printer.e_mask_of(1, printer.print_mask) + "\n");
+            // сервоприводы захвата шприцов (обе платы), уровень концевика штока, лазеры (плата 1)
+            send_servo_settings();
+            _TCPserver1.pushBuffer_in("num1 M589 J" + (st.syr_end_trig_level != 0 ? 1 : 0) + "\n");
+            // уровень датчиков лазера при перекрытом луче (для поиска сопла при калибровке)
+            _TCPserver1.pushBuffer_in("num1 M589 L" + (st.laser_blocked_level != 0 ? 1 : 0) + "\n");
+            // фильтр лазеров при поиске сопла
+            _TCPserver1.pushBuffer_in("num1 M589 F" + Math.Max(0, st.laser_filter_ms) + "\n");
             save_obj("settings_printer.json", st);
         }
 
@@ -1234,11 +1297,11 @@ namespace tcp_to_udp
             var command_af = cmd.Replace("  ", " ");
             var vars = command_af.Trim().Split(' ');
             var vals = new double[len];
-            for(int i=0;  i<len; i++)
+            for (int i = 0; i < len; i++)
             {
-                vals[i] = Convert.ToDouble(vars[1+i]);
+                vals[i] = Convert.ToDouble(vars[1 + i]);
             }
-            
+
             return vals;
         }
 
@@ -1302,7 +1365,7 @@ namespace tcp_to_udp
 
         public void auto_setup_cams()
         {
-            var frms_st =decode_last_frames();
+            var frms_st = decode_last_frames();
             CvInvoke.Imshow("st1", frms_st[1]);
             _TCPserver1.pushBuffer_in("M585 A R0\n");
             _TCPserver1.pushBuffer_in("M585 C R0\n");
@@ -1330,7 +1393,7 @@ namespace tcp_to_udp
             var vals_used = new bool[] { false, false, false };
             vals_used[maxIndex_bef] = true;
             vals_used[maxIndex_aft] = true;
-            for(int i=0; i<vals_used.Length;i++)
+            for (int i = 0; i < vals_used.Length; i++)
             {
                 if (!vals_used[i])
                 {
@@ -1339,20 +1402,20 @@ namespace tcp_to_udp
             }
         }
 
-        
+
 
         public static double[] comp_delt_mats(Mat[] frames_st, Mat[] frames_past)
         {
             var delts = new double[frames_st.Length];
-            for(int i=0; i<frames_st.Length;i++)
+            for (int i = 0; i < frames_st.Length; i++)
             {
-                if(frames_past[i]!=null && frames_st[i]!=null)
+                if (frames_past[i] != null && frames_st[i] != null)
                 {
                     Mat delt_mat = frames_past[i] - frames_st[i];
                     CvInvoke.CvtColor(delt_mat, delt_mat, ColorConversion.Rgb2Gray);
                     delts[i] = delt_mat.ToImage<Gray, byte>().GetAverage().Intensity;
                 }
-                
+
             }
             return delts;
         }
@@ -1457,6 +1520,11 @@ namespace tcp_to_udp
         //настройки моторов
         public int motors_count1 = 8;
 
+        // Fabion: порядок моторов в массивах *1 (индекс = номер мотора на Octopus).
+        // 0 (нет в файле) — старый: X Y Z1 Z2 Z3 E1 E2 E3; 2 — текущий: X Y Z1 E1 Z2 E2 Z3 E3
+        public const int MOTOR_LAYOUT_CUR = 2;
+        public int motor_layout = 0;
+
         public double[] a_max1;
         public double[] v_def1;
         public int[] end_inv1;
@@ -1467,13 +1535,13 @@ namespace tcp_to_udp
         public int[] soft_max_pos1;
         public int[] soft_min_pos1;
 
-        public int motors_count2 = 8;   // мембранный принтер: плата 2 — стол A, B, Z4–Z6, E4–E6
+        public int motors_count2 = 8;   // мембранный принтер: плата 2 — два мотора стола, Z и E головок 1–3
 
         // высота парковки Z1..Z6 (машинные мм) — куда поднимается невыбранная головка
         public double[] z_park_mm;
 
         //---------------- мембранный принтер: головки ----------------
-        // моторы Z и E головок 1..6 на их платах (головки 1–3 — плата 1, 4–6 — плата 2)
+        // моторы Z и E головок 1..6 на их платах (головки 1–3 — плата 2, 4–6 — плата 1; по схеме Z 2/4/6, E 3/5/7)
         public int[] head_z_motor;
         public int[] head_e_motor;
         // где сопло головки относительно сопла головки 1 на каретке (X, Y), мм
@@ -1482,9 +1550,19 @@ namespace tcp_to_udp
         // калибровка лазером: машинная Z, при которой сопло перекрывает луч; ok — значение есть
         public double[] nozzle_z_hit;
         public bool[] nozzle_hit_ok;
-        public double calib_vel = 1.0;          // скорость поиска луча, мм/с (головки 1–3)
-        public double calib_vel_board2 = 0.3;   // головки 4–6: плату 2 останавливает шлюз по сети — медленнее
-        public double table_vel = 20;           // поворот стола по умолчанию, °/с
+        public double calib_vel = 1.0;          // скорость поиска луча, мм/с (головки 4–6, плата 1 с лазером)
+        public double calib_vel_board2 = 0.3;   // головки 1–3: плату 2 останавливает шлюз по сети — медленнее
+        public double table_vel = 20;           // стол: скорость, мм/с (оба мотора стола)
+        // стол (плата 2, моторы 0 и 1 вместе): положения «рабочее» и «убран», мм от концевиков
+        public double table_work_mm = 0;
+        public double table_away_mm = 0;
+        // мягкие концевики платы 2 по моторам: 1 — ось не двигается, пока не прошла базирование
+        public int[] soft_en2 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        // пауза между командами сервоприводам, мс (SG90 тянут ток при старте — двигаем по одному)
+        public int servo_gap_ms = 400;
+        // серво прижима поворотного стола (плата 2, серво 3 и 4), тики по 10 мкс (150 = 1,5 мс — середина)
+        public int[] table_clamp_close_pos = { 150, 150 };
+        public int[] table_clamp_open_pos = { 150, 150 };
 
         public double[] a_max2;
         public double[] v_def2;
@@ -1518,6 +1596,21 @@ namespace tcp_to_udp
         public double[] calibrate_nossle_y;
         public double[] calibrate_nossle_z;
 
+        // скорости лазерной калибровки, мм/с: переезды между точками и медленный проход через луч
+        public double laser_calibr_vel_fast = 10;
+        public double laser_calibr_vel_slow = 3;
+        // фильтр лазеров на плате, мс: луч «перекрыт», только если перекрыт почти непрерывно (~90 %) это время;
+        // более короткие ложные срабатывания не видны ни калибровке, ни на экране (0 — без фильтра)
+        public int laser_filter_ms = 30;
+        // проверки калибровки: макс. расстояние между краями луча по X/Y (мм), допуск двух касаний по Z (мм),
+        // высота подъёма для повторного касания по Z (мм), число повторов при неудаче
+        public double laser_calibr_max_width = 3;
+        public double laser_calibr_z_tol = 0.2;
+        public double laser_calibr_z_recheck = 2;
+        public int laser_calibr_retries = 3;
+        // смещение головы каждого шприца относительно точек калибровки (мм): [шприц 1, шприц 2, шприц 3]
+        public double[] calibrate_nossles_offset_x;
+        public double[] calibrate_nossles_offset_y;
         public double[] calibrate_nossles_offset_z;
         //------------------------------------------
 
@@ -1533,11 +1626,18 @@ namespace tcp_to_udp
 
         //------------------------------------------
 
-        public int table_work_pos   = 0;
+        public int table_work_pos = 0;
         public int table_change_pos = 0;
         public int table_open_pos = 0;
-        public int lift_up_val      = 0;
+        public int lift_up_val = 0;
 
+        // Fabion: мягкие концевики по моторам (0 X, 1 Y, 2 Z1, 3 E1, 4 Z2, 5 E2, 6 Z3, 7 E3): 1 — включены
+        public int[] soft_en1 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        // серво захвата шприцов головок 1..6, тики по 10 мкс (115 ≈ 1,15 мс)
+        public int[] servo_close_pos = { 136, 136, 136, 136, 136, 136 };
+        public int[] servo_open_pos = { 115, 115, 115, 115, 115, 115 };
+        // Fabion: уровень концевика штока шприца (SYR_END) при срабатывании
+        public int syr_end_trig_level = 1;
         public int servo_open_val = 0;
         public int servo_close_val = 0;
 
@@ -1549,51 +1649,68 @@ namespace tcp_to_udp
 
         public int osc_rot_start_pos1 = 0;
         public int osc_rot_start_pos2 = 0;
+        // Fabion: уровень сигнала датчика лазера, когда луч перекрыт (датчики Fabion: 1)
+        public int laser_blocked_level = 1;
 
 
 
         public SettingsString()
         {
-            a_max1 =  new double[motors_count1];
-            v_def1 =  new double[motors_count1];
-            end_inv1 =  new int[motors_count1];
+            a_max1 = new double[motors_count1];
+            v_def1 = new double[motors_count1];
+            end_inv1 = new int[motors_count1];
             motor_dir1 = new int[motors_count1];
             steps_per_mm1 = new int[motors_count1];
-            home_dir1 =  new int[motors_count1];
-            home_pos1 =  new int[motors_count1];
+            home_dir1 = new int[motors_count1];
+            home_pos1 = new int[motors_count1];
 
-            a_max2 =  new double[motors_count2];
-            v_def2 =  new double[motors_count2];
-            end_inv2 =  new int[motors_count2];
+            a_max2 = new double[motors_count2];
+            v_def2 = new double[motors_count2];
+            end_inv2 = new int[motors_count2];
             motor_dir2 = new int[motors_count2];
             steps_per_mm2 = new int[motors_count2];
-            home_dir2 =  new int[motors_count2];
-            home_pos2 =  new int[motors_count2];
+            home_dir2 = new int[motors_count2];
+            home_pos2 = new int[motors_count2];
 
             for (int i = 0; i < motors_count1; i++)
             {
-                a_max1[i]     = 2;
-                v_def1[i]     = 2;
-                end_inv1[i]   = 0;
+                a_max1[i] = 2;
+                v_def1[i] = 2;
+                end_inv1[i] = 0;
                 motor_dir1[i] = 1;
                 steps_per_mm1[i] = 100;
-                home_dir1[i]  = 1;
-                home_pos1[i]  = 0;
+                home_dir1[i] = 1;
+                home_pos1[i] = 0;
             }
 
             for (int i = 0; i < motors_count2; i++)
             {
-                a_max2[i]     = 2;
-                v_def2[i]     = 2;
-                end_inv2[i]   = 0;
+                a_max2[i] = 2;
+                v_def2[i] = 2;
+                end_inv2[i] = 0;
                 motor_dir2[i] = 1;
                 steps_per_mm2[i] = 100;
-                home_dir2[i]  = 1;
-                home_pos2[i]  = 0;
+                home_dir2[i] = 1;
+                home_pos2[i] = 0;
             }
         }
 
         // Fabion: заполнить отсутствующие в json поля значениями по умолчанию
+        // Fabion: переставить настройки моторов из старого порядка (X Y Z1 Z2 Z3 E1 E2 E3)
+        // в новый (X Y Z1 E1 Z2 E2 Z3 E3), чтобы настройки Z и E остались за своими осями
+        public void migrate_motor_layout()
+        {
+            if (motor_layout >= MOTOR_LAYOUT_CUR) return;
+            int[] from = { 0, 1, 2, 5, 3, 6, 4, 7 };   // новый мотор i берёт настройки старого from[i]
+            T[] P<T>(T[] a) { if (a == null || a.Length < 8) return a; var r = (T[])a.Clone(); for (int i = 0; i < 8; i++) r[i] = a[from[i]]; return r; }
+            a_max1 = P(a_max1); v_def1 = P(v_def1);
+            end_inv1 = P(end_inv1); motor_dir1 = P(motor_dir1); steps_per_mm1 = P(steps_per_mm1);
+            home_dir1 = P(home_dir1); home_pos1 = P(home_pos1);
+            soft_min_pos1 = P(soft_min_pos1); soft_max_pos1 = P(soft_max_pos1);
+            motor_layout = MOTOR_LAYOUT_CUR;
+            Console.WriteLine("settings_printer.json: настройки моторов переставлены в порядок X Y Z1 E1 Z2 E2 Z3 E3");
+        }
+
         public void fill_missing()
         {
             int n = motors_count1;
@@ -1616,16 +1733,30 @@ namespace tcp_to_udp
             const int H = 6;
             double[] DH(double[] a, double v) { if (a != null && a.Length >= H) return a; var r = new double[H]; for (int i = 0; i < H; i++) r[i] = (a != null && i < a.Length) ? a[i] : v; return r; }
             int[] IH(int[] a, Func<int, int> v) { if (a != null && a.Length >= H) return a; var r = new int[H]; for (int i = 0; i < H; i++) r[i] = (a != null && i < a.Length) ? a[i] : v(i); return r; }
-            head_z_motor = IH(head_z_motor, i => 2 + i % 3);
-            head_e_motor = IH(head_e_motor, i => 5 + i % 3);
+            // старая раскладка пульта/шлюза от 2 декабря (Z 2,3,4 / E 5,6,7) — по схеме Z 2,4,6 / E 3,5,7
+            if (head_z_motor != null && head_e_motor != null &&
+                string.Join(",", head_z_motor) == "2,3,4,2,3,4" && string.Join(",", head_e_motor) == "5,6,7,5,6,7")
+            {
+                head_z_motor = null; head_e_motor = null;
+                Console.WriteLine("settings_printer.json: моторы головок переставлены по схеме: Z 2,4,6, E 3,5,7");
+            }
+            head_z_motor = IH(head_z_motor, i => 2 + 2 * (i % 3));
+            head_e_motor = IH(head_e_motor, i => 3 + 2 * (i % 3));
+            servo_close_pos = IH(servo_close_pos, i => 136);
+            servo_open_pos = IH(servo_open_pos, i => 115);
+            if (soft_en1 == null || soft_en1.Length < 8) soft_en1 = I(soft_en1, 0);
+            if (soft_en2 == null || soft_en2.Length < 8) soft_en2 = I2(soft_en2, 0);
+            if (servo_gap_ms < 0) servo_gap_ms = 0;
+            if (table_clamp_close_pos == null || table_clamp_close_pos.Length < 2) table_clamp_close_pos = new[] { 150, 150 };
+            if (table_clamp_open_pos == null || table_clamp_open_pos.Length < 2) table_clamp_open_pos = new[] { 150, 150 };
             // парковка, если не задана: на 2 мм ниже программного максимума Z (Z базируется вверх)
             int park_given = z_park_mm == null ? 0 : z_park_mm.Length;
             z_park_mm = DH(z_park_mm, 0);
             for (int h = park_given; h < H; h++)
             {
                 int zm = head_z_motor[h];
-                var smax = h < 3 ? soft_max_pos1 : soft_max_pos2;
-                var spm = h < 3 ? steps_per_mm1 : steps_per_mm2;
+                var smax = StepperPrinter.head_board(h) == 1 ? soft_max_pos1 : soft_max_pos2;
+                var spm = StepperPrinter.head_board(h) == 1 ? steps_per_mm1 : steps_per_mm2;
                 if (zm >= 0 && zm < smax.Length && zm < spm.Length && spm[zm] > 0)
                     z_park_mm[h] = Math.Max(0, (double)smax[zm] / spm[zm] - 2);
             }
@@ -1644,7 +1775,9 @@ namespace tcp_to_udp
             if (calibrate_nossle_x == null || calibrate_nossle_x.Length < 3) calibrate_nossle_x = new double[] { 0, 0, 0 };
             if (calibrate_nossle_y == null || calibrate_nossle_y.Length < 3) calibrate_nossle_y = new double[] { 0, 0, 0 };
             if (calibrate_nossle_z == null || calibrate_nossle_z.Length < 3) calibrate_nossle_z = new double[] { 0, 0, 0 };
-            if (calibrate_nossles_offset_z == null) calibrate_nossles_offset_z = new double[] { 0, 0, 0 };
+            if (calibrate_nossles_offset_x == null || calibrate_nossles_offset_x.Length < 3) calibrate_nossles_offset_x = new double[] { 0, 0, 0 };
+            if (calibrate_nossles_offset_y == null || calibrate_nossles_offset_y.Length < 3) calibrate_nossles_offset_y = new double[] { 0, 0, 0 };
+            if (calibrate_nossles_offset_z == null || calibrate_nossles_offset_z.Length < 3) calibrate_nossles_offset_z = new double[] { 0, 0, 0 };
             if (offset_plate_x == null || offset_plate_x.Length < 4) offset_plate_x = new double[] { 0, 0, 0, 0 };
             if (offset_plate_y == null || offset_plate_y.Length < 4) offset_plate_y = new double[] { 0, 0, 0, 0 };
             if (offset_plate_z == null || offset_plate_z.Length < 4) offset_plate_z = new double[] { 0, 0, 0, 0 };
@@ -1664,4 +1797,3 @@ namespace tcp_to_udp
 
 
 }
-

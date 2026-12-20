@@ -1927,6 +1927,8 @@ namespace tcp_to_udp
         public int prog_done = 0;
         public int wait_en = 0;
         public int wait_term = 0;
+        public int wait_term1 = 0;   // флаг «ожидание температуры» платы 1 (шприц, M579 T)
+        public int wait_term2 = 0;   // флаг платы 2 (стол, M140/M190 — нагрев на плате L)
 
         public int all_steps2 = 0;
 
@@ -2195,7 +2197,7 @@ namespace tcp_to_udp
             var e_off = 0d;
             var e_shift = 0d;                        // E на момент последней команды шлюза (T, G54): участок после неё начинается с E = 0
             var vel_cur = 10d;                       // мм/с
-            var table_deg = new double[] { motor_mm2(0), motor_mm2(1) };   // стол A, B (плата 2), градусы
+            bool table_warned = false;   // слова A/B в программе пропускаются (стол только с пульта)
             bool pos_rel = false, extr_rel = false;
             double arc_seg = 0.2;                    // длина хорды при разбиении дуг, мм
 
@@ -2228,19 +2230,9 @@ namespace tcp_to_udp
 
                 if (letter == 'G' && (code == 0 || code == 1) && (has(args, 'A') || has(args, 'B')))
                 {
-                    // поворотный стол: отдельный шаг перед движением строки (с остановкой каретки)
-                    var tvel = has(args, 'F') ? get(args, 'F') / 60d : table_vel;
-                    var table_frames = new List<StepperFrame>();
-                    foreach (var ax in new[] { 'A', 'B' })
-                    {
-                        if (!has(args, ax)) continue;
-                        int ti = ax == 'A' ? 0 : 1;
-                        table_deg[ti] = pos_rel ? table_deg[ti] + get(args, ax) : get(args, ax);
-                        table_frames.Add(new StepperFrame(2, 587, "I" + ti + " M" + tvel.ToString(CultureInfo.InvariantCulture), false, 0));
-                        table_frames.Add(new StepperFrame(2, 587, "I" + ti + " P" + table_deg[ti].ToString(CultureInfo.InvariantCulture), false, 0));
-                    }
-                    if (table_frames.Count > 0) table_frames[table_frames.Count - 1].consider_all_steps2 = 1;   // дождаться стола
-                    coms.AddRange(table_frames);
+                    // стол в печати не участвует (только убирается с пульта, M653) — слова A, B пропускаем
+                    if (!table_warned) Console.WriteLine("G-код: слова A/B (стол) пропущены — стол двигается только с пульта");
+                    table_warned = true;
                 }
                 if (letter == 'M' && code == 650)
                 {
@@ -2340,7 +2332,17 @@ namespace tcp_to_udp
                     }
                     else
                     {
-                        if (has(args, 'Z')) { coms.Add(new StepperFrame(1, 587, "I2 H", false, 0)); coms.Add(new StepperFrame(1, 587, "I3 H", false, 0)); coms.Add(new StepperFrame(1, 587, "I4 H")); }
+                        if (has(args, 'Z'))
+                        {
+                            // Z всех головок на своих платах, затем ждать обе платы
+                            for (int h = 0; h < HEADS; h++)
+                            {
+                                var b = head_board(h);
+                                if (b == 2 && !board2_active) continue;
+                                coms.Add(new StepperFrame(b, 587, "I" + z_motor(h) + " H", false, 0));
+                            }
+                            coms.Add(new StepperFrame(0, 1, board2_active ? 1 : 0, 0, 0, 0));
+                        }
                         if (has(args, 'X')) coms.Add(new StepperFrame(1, 587, "I0 H", false, has(args, 'Y') ? 0 : 1));
                         if (has(args, 'Y')) coms.Add(new StepperFrame(1, 587, "I1 H"));
                     }
@@ -2373,7 +2375,7 @@ namespace tcp_to_udp
                 {
                     // Fabion: температура на Octopus.
                     //   M104/M109 S<°C> — шприц (Пельтье, 5–37 °C) -> num1 M579 T<°C> E<1/0>
-                    //   M140/M190 S<°C> — стол (нагреватель PA1, Marlin) -> num1 M140 S<°C>
+                    //   M140/M190 S<°C> — стол (нагреватель PA1 платы L, Marlin) -> num2 M140 S<°C>
                     //   S0 — выключить. M109/M190 ждут, пока плата снимет флаг «ожидание температуры».
                     var temp_dest = get(args, 'S');
                     var t_str = temp_dest.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -2381,7 +2383,7 @@ namespace tcp_to_udp
                     if (code == 104 || code == 109)
                         coms.Add(new StepperFrame(1, 579, "T" + t_str + " E" + (temp_dest != 0 ? 1 : 0), false, wait));
                     else
-                        coms.Add(new StepperFrame(1, 140, "S" + t_str, false, wait));
+                        coms.Add(new StepperFrame(2, 140, "S" + t_str, false, wait));   // мембранный принтер: стол на плате L
                 }
                 else
                 {

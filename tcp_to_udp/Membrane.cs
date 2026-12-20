@@ -6,7 +6,8 @@ using System.Linq;
 namespace tcp_to_udp
 {
     //================ Мембранный принтер: 6 головок на одной каретке, две платы ================
-    // Плата 1 (num1): X, Y, Z1..Z3, E1..E3, лазер.  Плата 2 (num2): стол A, B, Z4..Z6, E4..E6.
+    // По схеме: плата 1 (num1, «R»): X, Y, головки 4–6, лазер; плата 2 (num2, «L»): стол (два мотора), головки 1–3.
+    // Моторы на обеих платах: 0, 1 — X/Y или стол; 2 Z, 3 E, 4 Z, 5 E, 6 Z, 7 E (первая, вторая, третья головка платы).
     // Выбранные головки (print_mask, бит 0 — головка 1) печатают одновременно: кадр несёт Z и E
     // «ведущей» головки (младшей из маски); прошивка раздаёт их всем Z/E своей маски, каждой —
     // со своим сдвигом. Шлюз шлёт каждый кадр движения обеим платам (одинаковые W, I, J).
@@ -36,19 +37,20 @@ namespace tcp_to_udp
         }
 
         //---------------- головки и моторы ----------------
-        public static int head_board(int h) { return h < 3 ? 1 : 2; }
+        public static int head_board(int h) { return h < 3 ? 2 : 1; }   // головки 1–3 — плата 2, 4–6 — плата 1
+        public static int head_servo(int h) { return Math.Max(h, 0) % 3; }      // сервопривод/концевик захвата на своей плате (0..2)
         public static bool in_mask(int h, int mask) { return ((mask >> h) & 1) == 1; }
         public bool head_selected(int h) { return in_mask(h, print_mask); }
 
         public int z_motor(int h)
         {
             var a = settins_string?.head_z_motor;
-            return (a != null && h >= 0 && h < a.Length) ? a[h] : 2 + (Math.Max(h, 0) % 3);
+            return (a != null && h >= 0 && h < a.Length) ? a[h] : 2 + 2 * (Math.Max(h, 0) % 3);   // 2, 4, 6
         }
         public int e_motor(int h)
         {
             var a = settins_string?.head_e_motor;
-            return (a != null && h >= 0 && h < a.Length) ? a[h] : 5 + (Math.Max(h, 0) % 3);
+            return (a != null && h >= 0 && h < a.Length) ? a[h] : 3 + 2 * (Math.Max(h, 0) % 3);   // 3, 5, 7
         }
         public int z_motor() { return z_motor(tool_active); }
         public int e_motor() { return e_motor(tool_active); }
