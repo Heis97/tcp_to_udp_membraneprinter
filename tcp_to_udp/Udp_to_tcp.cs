@@ -296,7 +296,7 @@ namespace tcp_to_udp
 
 
             var com_board = command.Replace("main", "").Trim();
-            if (membrane_exec(com_board)) return;      // мембранный принтер: M620–M626, M631, M639, M650–M654, M700
+            if (membrane_exec(com_board)) return;      // мембранный принтер: M620–M626, M631, M639, M650–M656, M700
             if (command.Contains("M590") || command.Contains("M591"))
             {
 
@@ -802,6 +802,10 @@ namespace tcp_to_udp
                                     printer.calibr_x = Convert.ToInt32(nossle_calib_vals[0]) - 48;
                                     printer.calibr_y = Convert.ToInt32(nossle_calib_vals[1]) - 48;
                                     printer.calibr_z = Convert.ToInt32(nossle_calib_vals[2]) - 48;
+                                    // мембранный: луч лазера (датчик 0) перекрыт? первая цифра поля лазеров
+                                    var las = vars_from_mes[6];
+                                    if (las.Length > 0 && char.IsDigit(las[0]))
+                                        printer.beam_blocked = (las[0] - '0') == (printer.settins_string?.laser_blocked_level ?? 1) ? 1 : 0;
 
                                     // Fabion: датчиков головок нет
                                 }
@@ -1552,6 +1556,17 @@ namespace tcp_to_udp
         public bool[] nozzle_hit_ok;
         public double calib_vel = 1.0;          // скорость поиска луча, мм/с (головки 4–6, плата 1 с лазером)
         public double calib_vel_board2 = 0.3;   // головки 1–3: плату 2 останавливает шлюз по сети — медленнее
+        // калибровка: поиск оси сопла по Y (луч один, вдоль X). Сопло опускается на calib_y_depth ниже
+        // точки, где оно задело луч, и каретка проходит луч по Y с обеих сторон; ось = середина.
+        // calib_y_span — на сколько отходить от номинальной Y в каждую сторону, мм (0 — без поиска оси, только Z)
+        public double calib_y_span = 3.0;
+        public double calib_y_depth = 0.8;      // мм ниже касания луча — где луч пересекает тело сопла
+        public double calib_y_vel = 1.0;        // скорость поиска по Y, мм/с
+        public double calib_z_clear = 0.5;      // мм над касанием луча — откуда точный поиск Z над осью
+        public double[] nozzle_y_axis;          // результат: машинная Y оси сопла на луче (для контроля)
+        // расстояние «луч → стол» каждой головки: машинная Z касания стола минус nozzle_z_hit (M656)
+        public double[] table_dz;
+        public bool[] table_dz_ok;
         public double table_vel = 20;           // стол: скорость, мм/с (оба мотора стола)
         // стол (плата 2, моторы 0 и 1 вместе): положения «рабочее» и «убран», мм от концевиков
         public double table_work_mm = 0;
@@ -1769,6 +1784,18 @@ namespace tcp_to_udp
                 for (int i = 0; i < H; i++) r[i] = nozzle_hit_ok != null && i < nozzle_hit_ok.Length && nozzle_hit_ok[i];
                 nozzle_hit_ok = r;
             }
+            nozzle_y_axis = DH(nozzle_y_axis, 0);
+            table_dz = DH(table_dz, 0);
+            if (table_dz_ok == null || table_dz_ok.Length < H)
+            {
+                var r = new bool[H];
+                for (int i = 0; i < H; i++) r[i] = table_dz_ok != null && i < table_dz_ok.Length && table_dz_ok[i];
+                table_dz_ok = r;
+            }
+            if (calib_y_span < 0) calib_y_span = 0;
+            if (calib_y_depth <= 0) calib_y_depth = 0.8;
+            if (calib_y_vel <= 0) calib_y_vel = 1.0;
+            if (calib_z_clear <= 0) calib_z_clear = 0.5;
             if (calib_vel <= 0) calib_vel = 1.0;
             if (calib_vel_board2 <= 0) calib_vel_board2 = 0.3;
             if (table_vel <= 0) table_vel = 20;

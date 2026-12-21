@@ -12,7 +12,11 @@ namespace tcp_to_udp
     // «ведущей» головки (младшей из маски); прошивка раздаёт их всем Z/E своей маски, каждой —
     // со своим сдвигом. Шлюз шлёт каждый кадр движения обеим платам (одинаковые W, I, J).
     // Высоты сопел: nozzle_z_hit[h] — машинная Z головки h, при которой сопло перекрывает луч
-    // лазера. Разница высот двух головок = разница их nozzle_z_hit.
+    // лазера. table_dz[h] — сколько от этой Z до касания соплом стола (машинная Z касания минус
+    // nozzle_z_hit[h]); у каждой головки своё: луч не строго параллелен столу, стол не идеально ровный.
+    // nozzle_table(h) = nozzle_z_hit[h] + table_dz[h] — машинная Z головки h, при которой сопло на столе.
+    // Разница высот двух головок при печати = разница их nozzle_table. table_dz меряется один раз
+    // (M656), после замены сопла достаточно снова найти луч (M631).
     public partial class StepperPrinter
     {
         public const int HEADS = 6;
@@ -28,6 +32,7 @@ namespace tcp_to_udp
         public bool homed1 = false;                  // базирование платы 1 выполнено в этом сеансе
         public bool homed2 = false;                  // то же для платы 2
         public double table_vel = 20;                // скорость поворота стола по умолчанию, °/с
+        public int beam_blocked = -1;                // луч лазера перекрыт (1) / свободен (0) / нет данных (-1)
 
         static StepperFrame[] new_frames(int n)
         {
@@ -130,26 +135,47 @@ namespace tcp_to_udp
             var r = hit_ref();
             return r >= 0 ? settins_string!.nozzle_z_hit[r] : 0;
         }
-        // поправка Z головки относительно опорной, мм (её показывает пульт)
+        // расстояние «луч → стол» головки h: своё, если измерено (M656); иначе — как у первой
+        // головки, у которой оно измерено; если не измерено ни у одной — 0 (Z = 0 на луче, как раньше)
+        public bool table_ok(int h)
+        {
+            var s = settins_string;
+            return s != null && s.table_dz_ok != null && h >= 0 && h < s.table_dz_ok.Length && s.table_dz_ok[h];
+        }
+        public int table_ref()
+        {
+            for (int h = 0; h < HEADS; h++) if (table_ok(h)) return h;
+            return -1;
+        }
+        public double table_dz_eff(int h)
+        {
+            if (table_ok(h)) return settins_string!.table_dz[h];
+            var r = table_ref();
+            return r >= 0 ? settins_string!.table_dz[r] : 0;
+        }
+        // машинная Z головки h, при которой сопло на столе (без луча измерений — на луче)
+        public double nozzle_table(int h) { return nozzle_hit(h) + table_dz_eff(h); }
+
+        // поправка Z головки относительно опорной при печати, мм (её показывает пульт)
         public double nozzle_dz(int h)
         {
             var r = hit_ref();
-            return r >= 0 ? nozzle_hit(h) - nozzle_hit(r) : 0;
+            return r >= 0 ? nozzle_table(h) - nozzle_table(r) : 0;
         }
         public void set_nozzle_dz(int h, double dz)
         {
             var s = settins_string;
             if (s == null || h < 0 || h >= HEADS) return;
             var r = hit_ref();
-            double base_z = r >= 0 ? nozzle_hit(r) : 0;
-            if (r < 0) { s.nozzle_z_hit[0] = 0; s.nozzle_hit_ok[0] = true; }
-            s.nozzle_z_hit[h] = base_z + dz;
+            double base_z = r >= 0 ? nozzle_table(r) : 0;
+            if (r < 0) { s.nozzle_z_hit[0] = 0; s.nozzle_hit_ok[0] = true; base_z = table_dz_eff(0); }
+            s.nozzle_z_hit[h] = base_z + dz - table_dz_eff(h);
             s.nozzle_hit_ok[h] = true;
             update_head_offsets();
         }
 
         // offset_nossle[h]: XY — где сопло h над лучом (точка луча для головки 1 минус шаг головки на
-        // каретке), Z — касание луча. AUTO = offset_nossle[ведущей] + подложка + offset_las_sys.
+        // каретке), Z — касание стола (nozzle_table). AUTO = offset_nossle[ведущей] + подложка + offset_las_sys.
         public void update_head_offsets()
         {
             var s = settins_string;
@@ -159,7 +185,7 @@ namespace tcp_to_udp
                 offset_nossle[h].p_xyz = new Point3d_GL(
                     s.calibrate_nossle_x[0] - s.head_pitch_x[h],
                     s.calibrate_nossle_y[0] - s.head_pitch_y[h],
-                    nozzle_hit(h));
+                    nozzle_table(h));
             }
         }
 
@@ -182,7 +208,7 @@ namespace tcp_to_udp
             var lb = board_lead(board, print_mask);
             if (lb >= 0)
             {
-                var z = fr.p_xyz.z + nozzle_hit(lb) - nozzle_hit(tool_active);
+                var z = fr.p_xyz.z + nozzle_table(lb) - nozzle_table(tool_active);
                 res[2] = (long)Math.Round(z * steps_mm_b(board, z_motor(lb)));
                 res[3] = (long)Math.Round(e_abs_mm * steps_mm_b(board, e_motor(lb)));
             }
@@ -232,7 +258,7 @@ namespace tcp_to_udp
                 var b = head_board(h);
                 if (b == 2 && !board2_active) continue;
                 if ((b == 1 && !move1) || (b == 2 && !move2)) continue;
-                var z = in_mask(h, mask) ? park_lead + nozzle_hit(h) - nozzle_hit(lead) : s.z_park_mm[h];
+                var z = in_mask(h, mask) ? park_lead + nozzle_table(h) - nozzle_table(lead) : s.z_park_mm[h];
                 prog.Add(new StepperFrame(b, 587, "I" + z_motor(h) + " P" + z.ToString(CultureInfo.InvariantCulture), false, 0));
             }
             if (prog.Count > 0) prog.Add(new StepperFrame(0, 1, board2_active ? 1 : 0, 0, 0, 0));   // ждать обе платы
@@ -246,12 +272,20 @@ namespace tcp_to_udp
             return prog.ToArray();
         }
 
-        // Строка «off» для пульта: поправки Z шести головок и маска откалиброванных в сеансе
+        // Строка «off» для пульта: поправки Z шести головок, маска откалиброванных в сеансе,
+        // затем расстояния «луч → стол» шести головок (мм) и маска головок, у которых оно измерено
         public string offsets_line()
         {
             var parts = new List<string> { "off" };
             for (int h = 0; h < HEADS; h++) parts.Add(Math.Round(nozzle_dz(h), 4).ToString(CultureInfo.InvariantCulture));
             parts.Add(calibrated_mask.ToString());
+            int tm = 0;
+            for (int h = 0; h < HEADS; h++)
+            {
+                parts.Add(Math.Round(table_dz_eff(h), 4).ToString(CultureInfo.InvariantCulture));
+                if (table_ok(h)) tm |= 1 << h;
+            }
+            parts.Add(tm.ToString());
             return string.Join(" ", parts);
         }
 

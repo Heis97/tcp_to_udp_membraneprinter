@@ -13,7 +13,9 @@ namespace tcp_to_udp
     //   M621             — все Z в парковку;  M622 <0..5> — Z одной головки в парковку
     //   M631 <n>         — калибровка высоты сопла головки n (1..6) лазером; 0 — всех выбранных по очереди
     //   M651 <n> <dz>    — задать поправку Z головки n вручную, мм (относительно опорной — обычно головки 1)
-    //   M652             — прислать поправки строкой «off dz1 … dz6 <маска откалиброванных>»
+    //   M652             — прислать поправки строкой «off dz1 … dz6 <маска откалиброванных> t1 … t6 <маска измеренных>»
+    //   M656 <n> [мм|X]  — расстояние «луч → стол» головки n: без числа — запомнить по текущей Z (сопло на столе),
+    //                      с числом — задать, X — забыть
     //   M700             — стоп: программа, калибровка, обе платы
     //   M623             — базирование обеих плат (все Z, затем X, Y и стол)
     //   M624 <0..5>      — захват шприца головки: каретка поршня едет до концевика штока, серво зажимает (делает плата)
@@ -235,6 +237,9 @@ namespace tcp_to_udp
                 case "M631":
                     start_calibration(iarg(1, 0));
                     return true;
+                case "M656":
+                    table_touch(parts);
+                    return true;
                 case "M651":
                     {
                         var n = iarg(1, 0);
@@ -370,11 +375,22 @@ namespace tcp_to_udp
         }
 
         //---------------- калибровка высот сопел лазером ----------------
-        // Луч идёт вдоль X. Для головки h: только она в маске → каретка в точку над лучом
-        // (calibrate_nossle_x/y[0] минус шаг головки head_pitch_x/y[h]) на высоте calibrate_nossle_z[0] →
-        // поиск: Z опускается со скоростью calib_vel (головки 4–6 — calib_vel_board2) до calibrate_nossle_z[1], пока луч не перекроется
-        // (плата 1 останавливает буфер сама; для головок 4–6 шлюз тут же останавливает плату 2) →
-        // машинная Z головки в момент перекрытия = nozzle_z_hit[h].
+        // Луч один и идёт вдоль X мимо всех головок. Для каждой головки h по очереди (в маске только она):
+        //  1. к лучу: каретка в (calibrate_nossle_x[0] − head_pitch_x[h], calibrate_nossle_y[0] − head_pitch_y[h]),
+        //     Z = calibrate_nossle_z[0] (над лучом);
+        //  2. грубо Z: опускание до перекрытия луча (не ниже calibrate_nossle_z[1]) → z1;
+        //  3. ось по Y (если calib_y_span > 0): сопло на calib_y_depth ниже z1, каретка отходит на
+        //     calib_y_span в −Y, идёт в +Y до перекрытия → y1; отходит в +Y, идёт в −Y до перекрытия → y2;
+        //     ось сопла yc = (y1 + y2) / 2 (запаздывание датчика с двух сторон одинаково и сокращается);
+        //  4. точно Z: подъём на calib_z_clear над z1, Y = yc, опускание до перекрытия → nozzle_z_hit[h].
+        // Поиск по Y останавливает плата 1 сама; Z головок 1–3 (плата 2) — шлюз по сети, поэтому
+        // для них скорость calib_vel_board2. Флаг поиска платы 1 (M589 C1) перед каждым поиском
+        // взводится только после того, как телеметрия показала C0 — чтобы не поймать старое «найдено».
+        const int ST_NEXT = 0, ST_TO_BEAM = 1, ST_Z1_START = 2, ST_Z1_RUN = 3, ST_Z1_HIT = 4,
+                  ST_YA_START = 5, ST_YA_RUN = 6, ST_YA_HIT = 7, ST_YB_START = 8, ST_YB_RUN = 9, ST_YB_HIT = 10,
+                  ST_Z2_START = 11, ST_Z2_RUN = 12, ST_Z2_HIT = 13, ST_RAISED = 14;
+        double calib_z1 = 0, calib_ya = 0, calib_yn = 0;
+
         void start_calibration(int n)
         {
             var s = printer.settins_string;
@@ -387,10 +403,11 @@ namespace tcp_to_udp
             if (calib_queue.Count == 0) { Console.WriteLine("M631: нет головок для калибровки"); return; }
             if (!printer.homed1) Console.WriteLine("M631: внимание — базирование платы 1 в этом сеансе не выполнялось");
             calib_restore_mask = printer.print_mask;
-            calib_stage = 0;
+            calib_stage = ST_NEXT;
             printer.calibrating_nossle = true;
             calib_t = DateTime.Now.Ticks;
-            Console.WriteLine("Калибровка высот сопел: головки " + string.Join(", ", calib_queue.Select(h => (h + 1).ToString())));
+            Console.WriteLine("Калибровка высот сопел: головки " + string.Join(", ", calib_queue.Select(h => (h + 1).ToString())) +
+                (s.calib_y_span > 0 ? " (с поиском оси по Y ±" + inv(s.calib_y_span) + " мм)" : " (только Z)"));
         }
 
         void calib_next_stage(int stage)
@@ -398,6 +415,27 @@ namespace tcp_to_udp
             calib_stage = stage;
             calib_t = DateTime.Now.Ticks;
             Console.WriteLine("Калибровка головки " + (calib_head + 1) + ": этап " + stage);
+        }
+
+        // программа перемещения от текущей точки через точки pts (x, y, z, скорость); c — флаг поиска
+        // платы 1 в начале ("C0" — выключить, "C1" — останавливаться при перекрытии луча)
+        void calib_move(string c, params (double x, double y, double z, double v)[] pts)
+        {
+            var prog = new List<StepperFrame>();
+            prog.Add(new StepperFrame(1, 589, c, false));
+            var cur = printer.cur_frame.clone();
+            cur.vel = printer.jog_xyz_vel;
+            prog.Add(cur);
+            foreach (var p in pts) prog.Add(new StepperFrame(new Point3d_GL(p.x, p.y, p.z), 0, p.v));
+            printer.start_alternate_prog(prog.ToArray());
+        }
+
+        bool search_stage(int st) { return st == ST_Z1_RUN || st == ST_YA_RUN || st == ST_YB_RUN || st == ST_Z2_RUN; }
+
+        void calib_fail(string why)
+        {
+            Console.WriteLine("Калибровка головки " + (calib_head + 1) + ": " + why + " — пропущена");
+            raise_after_calib();
         }
 
         void membrane_calib_step(bool commands_load, bool printer_work)
@@ -408,11 +446,12 @@ namespace tcp_to_udp
             var hb = StepperPrinter.head_board(h);
 
             // перекрытие луча ловим сразу, не дожидаясь очередей: плату 2 надо остановить немедленно
-            if (calib_stage == 3 && printer.calibr_z == 2 && !calib_hit_seen)
+            // (её кольцевой буфер — Z головок 1–3 или просто кадры с той же Z, пока плата 1 ищет по Y)
+            if (search_stage(calib_stage) && printer.calibr_z == 2 && !calib_hit_seen)
             {
                 calib_hit_seen = true;
-                if (hb == 2) load_commands(new[] { "num2 M589 S" });
-                calib_next_stage(4);
+                if (printer.board2_active) load_commands(new[] { "num2 M589 S" });
+                calib_next_stage(calib_stage + 1);
                 return;
             }
 
@@ -421,17 +460,20 @@ namespace tcp_to_udp
                 Console.WriteLine("Калибровка головки " + (h + 1) + ": превышено время этапа " + calib_stage + " — остановлено");
                 load_commands(new[] { "num1 M589 C0" });
                 calib_queue.Clear();
-                calib_stage = 0;
+                calib_stage = ST_NEXT;
                 finish_calibration();
                 return;
             }
 
             if (!commands_load || printer_work) return;
             bool idle = printer.prog_state == StepperPrinter.programm_state.STOP;
+            bool settled = DateTime.Now.Ticks - calib_t >= TimeSpan.TicksPerSecond / 3 && !(printer.board2_active && printer.all_steps2 == 1);
+            var vz = hb == 2 ? s.calib_vel_board2 : s.calib_vel;
+            var x = s.calibrate_nossle_x[0] - s.head_pitch_x[h];
 
             switch (calib_stage)
             {
-                case 0:                                   // следующая головка
+                case ST_NEXT:                             // следующая головка
                     if (!idle) return;
                     if (calib_queue.Count == 0) { finish_calibration(); return; }
                     calib_head = calib_queue[0];
@@ -442,97 +484,207 @@ namespace tcp_to_udp
                         Console.WriteLine("Калибровка головки " + (h + 1) + ": плата 2 не на связи — пропущена");
                         return;
                     }
-                    calib_hit_seen = false;
                     printer.start_alternate_prog(printer.mask_change_prog(1 << h, true, printer.board2_active));
-                    calib_next_stage(1);
+                    calib_next_stage(ST_TO_BEAM);
                     break;
 
-                case 1:                                   // к лучу
+                case ST_TO_BEAM:                          // к лучу: над ним, в номинальной Y
                     if (!idle) return;
                     {
                         printer.cur_coordinate_system = StepperPrinter.coordinate_system.INTERNAL;
                         printer.offset_frame = printer.comp_offset(printer.cur_coordinate_system);
-                        var x = s.calibrate_nossle_x[0] - s.head_pitch_x[h];
-                        var y = s.calibrate_nossle_y[0] - s.head_pitch_y[h];
+                        calib_yn = s.calibrate_nossle_y[0] - s.head_pitch_y[h];
                         var z0 = s.calibrate_nossle_z[0];
-                        var prog = new List<StepperFrame>();
-                        var cur = printer.cur_frame.clone();
-                        cur.vel = printer.jog_xyz_vel;
-                        prog.Add(cur);
-                        if (cur.p_xyz.z < z0) prog.Add(new StepperFrame(new Point3d_GL(cur.p_xyz.x, cur.p_xyz.y, z0), 0, printer.jog_xyz_vel));
-                        prog.Add(new StepperFrame(new Point3d_GL(x, y, Math.Max(z0, cur.p_xyz.z)), 0, printer.jog_xyz_vel));
-                        prog.Add(new StepperFrame(new Point3d_GL(x, y, z0), 0, printer.jog_xyz_vel));
-                        printer.start_alternate_prog(prog.ToArray());
+                        var cur = printer.cur_frame.p_xyz;
+                        var zt = Math.Max(z0, cur.z);
+                        calib_move("C0", (cur.x, cur.y, zt, printer.jog_xyz_vel), (x, calib_yn, zt, printer.jog_xyz_vel),
+                                   (x, calib_yn, z0, printer.jog_xyz_vel));
                     }
-                    calib_next_stage(2);
+                    calib_next_stage(ST_Z1_START);
                     break;
 
-                case 2:                                   // поиск: Z вниз до перекрытия луча
+                case ST_Z1_START:                         // грубо: Z вниз до перекрытия луча
+                    if (!idle || printer.calibr_z != 0) return;
+                    if (printer.beam_blocked == 1) { calib_fail("луч перекрыт ещё над ним (Z " + inv(s.calibrate_nossle_z[0]) + ") — поднимите calibrate_nossle_z[0]"); return; }
+                    calib_hit_seen = false;
+                    { var c = printer.cur_frame.p_xyz; calib_move("C1", (c.x, c.y, s.calibrate_nossle_z[1], vz)); }
+                    calib_next_stage(ST_Z1_RUN);
+                    break;
+
+                case ST_Z1_RUN:                           // дошли до низа, а луч цел — головки нет или она выше
                     if (!idle) return;
+                    calib_fail("луч не перекрыт до Z " + inv(s.calibrate_nossle_z[1]));
+                    break;
+
+                case ST_Z1_HIT:                           // грубая Z найдена
+                    if (!settled) return;
+                    calib_z1 = printer.head_z_mm(h);
+                    Console.WriteLine("Головка " + (h + 1) + ": грубо — луч на Z " + inv(calib_z1));
+                    if (s.calib_y_span <= 0)              // поиск оси выключен — грубая Z и есть результат
                     {
-                        var prog = new List<StepperFrame>();
-                        prog.Add(new StepperFrame(1, 589, "C1", false));
-                        var cur = printer.cur_frame.clone();
-                        prog.Add(cur);
-                        var v = hb == 2 ? s.calib_vel_board2 : s.calib_vel;
-                        prog.Add(new StepperFrame(new Point3d_GL(cur.p_xyz.x, cur.p_xyz.y, s.calibrate_nossle_z[1]), 0, v));
-                        printer.start_alternate_prog(prog.ToArray());
+                        calib_save(calib_z1, double.NaN);
+                        raise_after_calib();
+                        return;
                     }
-                    calib_next_stage(3);
+                    {                                     // ниже на calib_y_depth и в сторону −Y
+                        var c = printer.cur_frame.p_xyz;
+                        var zd = c.z - s.calib_y_depth;
+                        calib_move("C0", (c.x, c.y, zd, vz), (c.x, calib_yn - s.calib_y_span, zd, printer.jog_xyz_vel));
+                    }
+                    calib_next_stage(ST_YA_START);
                     break;
 
-                case 3:                                   // дошли до низа, а луч цел — головки нет или она выше
+                case ST_YA_START:                         // из −Y в +Y до перекрытия
+                    if (!idle || printer.calibr_z != 0) return;
+                    if (printer.beam_blocked == 1) { calib_fail("в стороне (Y − " + inv(s.calib_y_span) + ") луч всё ещё перекрыт — увеличьте calib_y_span"); return; }
+                    calib_hit_seen = false;
+                    { var c = printer.cur_frame.p_xyz; calib_move("C1", (c.x, calib_yn + s.calib_y_span, c.z, s.calib_y_vel)); }
+                    calib_next_stage(ST_YA_RUN);
+                    break;
+
+                case ST_YA_RUN:
+                case ST_YB_RUN:
                     if (!idle) return;
-                    Console.WriteLine("Калибровка головки " + (h + 1) + ": луч не перекрыт до Z " + inv(s.calibrate_nossle_z[1]) + " — пропущена");
+                    calib_fail("проход по Y без перекрытия луча — сопло не дошло до луча (увеличьте calib_y_depth) или ось дальше calib_y_span");
+                    break;
+
+                case ST_YA_HIT:                           // край 1 найден — в сторону +Y
+                    if (!settled) return;
+                    calib_ya = printer.motor_mm(1);
+                    { var c = printer.cur_frame.p_xyz; calib_move("C0", (c.x, calib_yn + s.calib_y_span, c.z, printer.jog_xyz_vel)); }
+                    calib_next_stage(ST_YB_START);
+                    break;
+
+                case ST_YB_START:                         // из +Y в −Y до перекрытия
+                    if (!idle || printer.calibr_z != 0) return;
+                    if (printer.beam_blocked == 1) { calib_fail("в стороне (Y + " + inv(s.calib_y_span) + ") луч всё ещё перекрыт — увеличьте calib_y_span"); return; }
+                    calib_hit_seen = false;
+                    { var c = printer.cur_frame.p_xyz; calib_move("C1", (c.x, calib_yn - s.calib_y_span, c.z, s.calib_y_vel)); }
+                    calib_next_stage(ST_YB_RUN);
+                    break;
+
+                case ST_YB_HIT:                           // край 2 найден — ось посередине; вверх и на ось
+                    if (!settled) return;
+                    {
+                        var yb = printer.motor_mm(1);
+                        var yc = (calib_ya + yb) / 2;
+                        var w = Math.Abs(yb - calib_ya);
+                        Console.WriteLine("Головка " + (h + 1) + ": края по Y " + inv(calib_ya) + " и " + inv(yb) + ", ось " + inv(yc) +
+                                          " (номинал " + inv(calib_yn) + ", отличие " + inv(yc - calib_yn) + "), ширина тени " + inv(w));
+                        if (s.laser_calibr_max_width > 0 && w > s.laser_calibr_max_width)
+                        {
+                            calib_fail("тень шире laser_calibr_max_width (" + inv(w) + " > " + inv(s.laser_calibr_max_width) + ") — похоже на ложное срабатывание");
+                            return;
+                        }
+                        s.nozzle_y_axis[h] = yc;
+                        var c = printer.cur_frame.p_xyz;
+                        var zu = calib_z1 + s.calib_z_clear;
+                        calib_move("C0", (c.x, c.y, zu, vz), (c.x, yc, zu, printer.jog_xyz_vel));
+                    }
+                    calib_next_stage(ST_Z2_START);
+                    break;
+
+                case ST_Z2_START:                         // точно: Z вниз над осью до перекрытия
+                    if (!idle || printer.calibr_z != 0) return;
+                    if (printer.beam_blocked == 1) { calib_fail("над осью (Z " + inv(calib_z1 + s.calib_z_clear) + ") луч перекрыт — увеличьте calib_z_clear"); return; }
+                    calib_hit_seen = false;
+                    { var c = printer.cur_frame.p_xyz; calib_move("C1", (c.x, c.y, s.calibrate_nossle_z[1], vz)); }
+                    calib_next_stage(ST_Z2_RUN);
+                    break;
+
+                case ST_Z2_RUN:
+                    if (!idle) return;
+                    calib_fail("над осью луч не перекрыт до Z " + inv(s.calibrate_nossle_z[1]));
+                    break;
+
+                case ST_Z2_HIT:                           // результат
+                    if (!settled) return;
+                    calib_save(printer.head_z_mm(h), s.nozzle_y_axis[h]);
                     raise_after_calib();
                     break;
 
-                case 4:                                   // луч перекрыт: ждём остановки и свежего положения
-                    if (hb == 2 && printer.all_steps2 == 1) return;
-                    if (DateTime.Now.Ticks - calib_t < TimeSpan.TicksPerSecond / 3) return;
-                    {
-                        var z_hit = printer.head_z_mm(h);
-                        s.nozzle_z_hit[h] = z_hit;
-                        s.nozzle_hit_ok[h] = true;
-                        printer.calibrated_mask |= 1 << h;
-                        printer.tool_calibrated_auto[h] = true;
-                        printer.update_head_offsets();
-                        save_printer_settings();
-                        Console.WriteLine("Головка " + (h + 1) + ": сопло перекрыло луч на Z " + inv(z_hit) + " (поправка " + inv(printer.nozzle_dz(h)) + ")");
-                        push_offsets();
-                    }
-                    raise_after_calib();
-                    break;
-
-                case 5:                                   // подъём выполнен
+                case ST_RAISED:                           // подъём выполнен
                     if (!idle) return;
-                    calib_next_stage(0);
+                    calib_next_stage(ST_NEXT);
                     break;
             }
+        }
+
+        void calib_save(double z_hit, double y_axis)
+        {
+            var s = printer.settins_string!;
+            var h = calib_head;
+            s.nozzle_z_hit[h] = z_hit;
+            s.nozzle_hit_ok[h] = true;
+            printer.calibrated_mask |= 1 << h;
+            printer.tool_calibrated_auto[h] = true;
+            printer.update_head_offsets();
+            save_printer_settings();
+            Console.WriteLine("Головка " + (h + 1) + ": сопло перекрыло луч на Z " + inv(z_hit) +
+                              (double.IsNaN(y_axis) ? "" : " над осью Y " + inv(y_axis)) +
+                              ", касание стола Z " + inv(printer.nozzle_table(h)) +
+                              (printer.table_ok(h) ? "" : " (луч → стол не измерено у этой головки)") +
+                              ", поправка " + inv(printer.nozzle_dz(h)));
+            push_offsets();
         }
 
         void raise_after_calib()
         {
             var s = printer.settins_string!;
-            var prog = new List<StepperFrame>();
-            prog.Add(new StepperFrame(1, 589, "C0", false));
-            var cur = printer.cur_frame.clone();
-            prog.Add(cur);
-            prog.Add(new StepperFrame(new Point3d_GL(cur.p_xyz.x, cur.p_xyz.y, Math.Max(s.calibrate_nossle_z[0], cur.p_xyz.z + 10)), 0, printer.jog_xyz_vel));
-            printer.start_alternate_prog(prog.ToArray());
-            calib_next_stage(5);
+            var c = printer.cur_frame.p_xyz;
+            calib_move("C0", (c.x, c.y, Math.Max(s.calibrate_nossle_z[0], c.z + 10), printer.jog_xyz_vel));
+            calib_next_stage(ST_RAISED);
         }
 
         void finish_calibration()
         {
             printer.calibrating_nossle = false;
-            calib_stage = 0;
+            calib_stage = ST_NEXT;
             if (calib_restore_mask != 0)
                 printer.start_alternate_prog(printer.mask_change_prog(calib_restore_mask, printer.homed1, printer.homed2));
             printer.cur_coordinate_system = printer.dest_coordinate_system;
             printer.offset_frame = printer.comp_offset(printer.cur_coordinate_system);
             push_offsets();
             Console.WriteLine("Калибровка высот сопел завершена: " + printer.offsets_line());
+        }
+
+        // M656 <n> — запомнить касание стола головкой n: сопло опущено до стола (лист бумаги)
+        // M656 <n> <мм> — задать расстояние «луч → стол» вручную; M656 <n> X — забыть
+        void table_touch(string[] parts)
+        {
+            var s = printer.settins_string;
+            if (s == null) return;
+            int n = 0;
+            if (parts.Length > 1) int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out n);
+            if (n < 1 || n > StepperPrinter.HEADS) { Console.WriteLine("M656: номер головки 1..6"); return; }
+            var h = n - 1;
+            if (parts.Length > 2 && parts[2].ToUpperInvariant() == "X")
+            {
+                s.table_dz_ok[h] = false;
+                Console.WriteLine("Головка " + n + ": расстояние «луч → стол» сброшено");
+            }
+            else if (parts.Length > 2)
+            {
+                if (!double.TryParse(parts[2].Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out var dz))
+                { Console.WriteLine("M656: не число — " + parts[2]); return; }
+                s.table_dz[h] = dz;
+                s.table_dz_ok[h] = true;
+                Console.WriteLine("Головка " + n + ": луч → стол задано " + inv(s.table_dz[h]) + " мм");
+            }
+            else
+            {
+                if (!s.nozzle_hit_ok[h]) { Console.WriteLine("M656: головка " + n + " ещё не откалибрована лазером (M631) — касание не к чему привязать"); return; }
+                if (StepperPrinter.head_board(h) == 2 && !printer.board2_active) { Console.WriteLine("M656: плата 2 не на связи"); return; }
+                var zt = printer.head_z_mm(h);
+                s.table_dz[h] = zt - s.nozzle_z_hit[h];
+                s.table_dz_ok[h] = true;
+                Console.WriteLine("Головка " + n + ": касание стола на Z " + inv(zt) + ", луч на Z " + inv(s.nozzle_z_hit[h]) +
+                                  " → луч → стол " + inv(s.table_dz[h]) + " мм");
+            }
+            printer.update_head_offsets();
+            printer.offset_frame = printer.comp_offset(printer.cur_coordinate_system);
+            save_printer_settings();
+            push_offsets();
         }
     }
 }
