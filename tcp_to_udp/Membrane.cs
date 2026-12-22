@@ -246,18 +246,21 @@ namespace tcp_to_udp
         // поправками высоты; ждать обе платы; затем маски буфера. move1/move2 — двигать ли Z на
         // плате 1/2 (до базирования положение Z неизвестно — тогда только маски).
         // Возвращает программу для start_alternate_prog; маску и ведущую головку меняет сразу.
-        public StepperFrame[] mask_change_prog(int mask, bool move1 = true, bool move2 = true)
+        // park_z — Z ведущей вместо z_park_mm (NaN — z_park_mm); only — двигать только эти головки (бит h)
+        public StepperFrame[] mask_change_prog(int mask, bool move1 = true, bool move2 = true,
+                                               double park_z = double.NaN, int only = 0x3F)
         {
             var prog = new List<StepperFrame>();
             var lead = lead_of(mask);
             if (lead < 0) return prog.ToArray();
             var s = settins_string!;
-            var park_lead = s.z_park_mm[lead];
+            var park_lead = double.IsNaN(park_z) ? s.z_park_mm[lead] : park_z;
             for (int h = 0; h < HEADS; h++)
             {
                 var b = head_board(h);
                 if (b == 2 && !board2_active) continue;
                 if ((b == 1 && !move1) || (b == 2 && !move2)) continue;
+                if ((only >> h & 1) == 0) continue;
                 var z = in_mask(h, mask) ? park_lead + nozzle_table(h) - nozzle_table(lead) : s.z_park_mm[h];
                 prog.Add(new StepperFrame(b, 587, "I" + z_motor(h) + " P" + z.ToString(CultureInfo.InvariantCulture), false, 0));
             }

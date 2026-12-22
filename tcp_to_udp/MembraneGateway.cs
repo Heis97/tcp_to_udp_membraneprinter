@@ -400,6 +400,7 @@ namespace tcp_to_udp
         double calib_sw_z = 0;      // Z текущего прохода змейки
         int calib_sw_dir = 1;       // направление прохода: +1 — из −Y в +Y
         int calib_sw_n = 0;         // номер прохода (0 — первый, на calibrate_nossle_z[0])
+        int calib_all = 0;          // маска всех калибруемых в этом запуске головок
 
         void start_calibration(int n)
         {
@@ -413,6 +414,8 @@ namespace tcp_to_udp
             if (calib_queue.Count == 0) { Console.WriteLine("M631: нет головок для калибровки"); return; }
             if (!printer.homed1) Console.WriteLine("M631: внимание — базирование платы 1 в этом сеансе не выполнялось");
             calib_restore_mask = printer.print_mask;
+            calib_all = 0;
+            foreach (var hh in calib_queue) calib_all |= 1 << hh;
             calib_stage = ST_NEXT;
             printer.calibrating_nossle = true;
             calib_t = DateTime.Now.Ticks;
@@ -505,7 +508,24 @@ namespace tcp_to_udp
                         Console.WriteLine("Калибровка головки " + (h + 1) + ": плата 2 не на связи — пропущена");
                         return;
                     }
-                    printer.start_alternate_prog(printer.mask_change_prog(1 << h, true, printer.board2_active));
+                    {
+                        // Z выше calibrate_nossle_z[0] не поднимаем (над точкой калибровки может быть мало места):
+                        // калибруемые головки, которые ниже неё, поднимаются до неё — чтобы их сопла не
+                        // перекрывали луч, пока ищется эта; остальные головки не трогаем. Маска — без движения Z.
+                        var z0 = s.calibrate_nossle_z[0];
+                        var prog = new List<StepperFrame>();
+                        for (int hh = 0; hh < StepperPrinter.HEADS; hh++)
+                        {
+                            if ((calib_all >> hh & 1) == 0) continue;
+                            var b = StepperPrinter.head_board(hh);
+                            if (b == 2 && !printer.board2_active) continue;
+                            if (printer.head_z_mm(hh) >= z0 - 0.01) continue;
+                            prog.Add(new StepperFrame(b, 587, "I" + printer.z_motor(hh) + " P" + z0.ToString(CultureInfo.InvariantCulture), false, 0));
+                        }
+                        if (prog.Count > 0) prog.Add(new StepperFrame(0, 1, printer.board2_active ? 1 : 0, 0, 0, 0));   // ждать обе платы
+                        prog.AddRange(printer.mask_change_prog(1 << h, false, false));
+                        printer.start_alternate_prog(prog.ToArray());
+                    }
                     calib_next_stage(ST_TO_BEAM);
                     break;
 
@@ -572,7 +592,7 @@ namespace tcp_to_udp
                                       " (проход " + (calib_sw_n + 1) + ")");
                     {                                     // чуть ниже и в сторону −Y — к поиску краёв
                         var c = printer.cur_frame.p_xyz;
-                        var zd = calib_z1 - s.calib_y_depth;
+                        var zd = Math.Max(calib_z1 - s.calib_y_depth, s.calibrate_nossle_z[1]);
                         calib_move(calib_off(), (c.x, c.y, zd, vz), (c.x, calib_side(-1), zd, printer.jog_xyz_vel));
                     }
                     calib_next_stage(ST_YA_START);
@@ -641,7 +661,8 @@ namespace tcp_to_udp
                         }
                         s.nozzle_y_axis[h] = yc;
                         var c = printer.cur_frame.p_xyz;
-                        var zu = calib_z1 + s.calib_z_step + s.calib_z_clear;   // выше прохода, где луч был цел
+                        // выше прохода, где луч был цел, но не выше calibrate_nossle_z[0]
+                        var zu = Math.Min(calib_z1 + s.calib_z_step + s.calib_z_clear, s.calibrate_nossle_z[0]);
                         calib_move(calib_off(), (c.x, c.y, zu, vz), (c.x, yc, zu, printer.jog_xyz_vel));
                     }
                     calib_next_stage(ST_Z2_START);
@@ -649,7 +670,7 @@ namespace tcp_to_udp
 
                 case ST_Z2_START:                         // точно: Z вниз над осью до перекрытия
                     if (!idle || calib_found() != 0) return;
-                    if (printer.beam_blocked == 1) { calib_fail("над осью (Z " + inv(calib_z1 + s.calib_z_step + s.calib_z_clear) + ") луч перекрыт — увеличьте calib_z_clear"); return; }
+                    if (printer.beam_blocked == 1) { calib_fail("над осью (Z " + inv(printer.head_z_mm(h)) + ") луч перекрыт — увеличьте calib_z_clear"); return; }
                     calib_hit_seen = false;
                     { var c = printer.cur_frame.p_xyz; calib_move(calib_on(), (c.x, c.y, s.calibrate_nossle_z[1], vz)); }
                     calib_next_stage(ST_Z2_RUN);
@@ -695,7 +716,8 @@ namespace tcp_to_udp
         {
             var s = printer.settins_string!;
             var c = printer.cur_frame.p_xyz;
-            calib_move(calib_off(), (c.x, c.y, Math.Max(s.calibrate_nossle_z[0], c.z + 10), printer.jog_xyz_vel));
+            // подъём только до calibrate_nossle_z[0] (выше может не быть места)
+            calib_move(calib_off(), (c.x, c.y, Math.Max(s.calibrate_nossle_z[0], c.z), printer.jog_xyz_vel));
             calib_next_stage(ST_RAISED);
         }
 
@@ -703,8 +725,19 @@ namespace tcp_to_udp
         {
             printer.calibrating_nossle = false;
             calib_stage = ST_NEXT;
+            // прежняя маска; её головки выравниваются по высоте (сопла на одной высоте над столом) так, чтобы
+            // самая верхняя встала на calibrate_nossle_z[0], а не на парковку — выше может не быть места.
+            // Остальные головки остаются где есть.
             if (calib_restore_mask != 0)
-                printer.start_alternate_prog(printer.mask_change_prog(calib_restore_mask, printer.homed1, printer.homed2));
+            {
+                var lead = StepperPrinter.lead_of(calib_restore_mask);
+                double up = 0;
+                for (int hh = 0; hh < StepperPrinter.HEADS; hh++)
+                    if ((calib_restore_mask >> hh & 1) != 0)
+                        up = Math.Max(up, printer.nozzle_table(hh) - printer.nozzle_table(lead));
+                printer.start_alternate_prog(printer.mask_change_prog(calib_restore_mask, printer.homed1, printer.homed2,
+                                                                      printer.settins_string!.calibrate_nossle_z[0] - up, calib_restore_mask));
+            }
             printer.cur_coordinate_system = printer.dest_coordinate_system;
             printer.offset_frame = printer.comp_offset(printer.cur_coordinate_system);
             push_offsets();
