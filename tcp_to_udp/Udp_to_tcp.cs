@@ -802,10 +802,11 @@ namespace tcp_to_udp
                                     printer.calibr_x = Convert.ToInt32(nossle_calib_vals[0]) - 48;
                                     printer.calibr_y = Convert.ToInt32(nossle_calib_vals[1]) - 48;
                                     printer.calibr_z = Convert.ToInt32(nossle_calib_vals[2]) - 48;
-                                    // мембранный: луч лазера (датчик 0) перекрыт? первая цифра поля лазеров
+                                    // мембранный: луч лазера калибровки (вход calib_laser) перекрыт? цифра поля лазеров
                                     var las = vars_from_mes[6];
-                                    if (las.Length > 0 && char.IsDigit(las[0]))
-                                        printer.beam_blocked = (las[0] - '0') == (printer.settins_string?.laser_blocked_level ?? 1) ? 1 : 0;
+                                    var lch = printer.settins_string?.calib_laser == 1 ? 1 : 0;
+                                    if (las.Length > lch && char.IsDigit(las[lch]))
+                                        printer.beam_blocked = (las[lch] - '0') == (printer.settins_string?.laser_blocked_level ?? 1) ? 1 : 0;
 
                                     // Fabion: датчиков головок нет
                                 }
@@ -1561,6 +1562,9 @@ namespace tcp_to_udp
         // calib_z_step; затем края по Y с двух сторон (ось = середина); затем Z над осью.
         // calib_y_span — на сколько отходить от номинальной Y в каждую сторону, мм (0 — без поиска по Y, только Z)
         public double calib_y_span = 3.0;
+        // вход лазера калибровки на плате 1: 0 — LASER_END1 (PB6), поиск флагом C; 1 — LASER_END2 (PB7), флагом A
+        // (в прошивке Fabion это «луч X»). Останавливают каретку оба одинаково — меняется только вход.
+        public int calib_laser = 0;
         public double calib_z_step = 0.5;       // шаг опускания между проходами змейки, мм
         public double calib_y_sweep_vel = 4.0;  // скорость прохода змейки, мм/с
         public double calib_y_depth = 0.3;      // после находки ещё ниже, мм — чтобы луч пересекал тело сопла
