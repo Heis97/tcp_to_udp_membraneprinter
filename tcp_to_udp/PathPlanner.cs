@@ -1980,7 +1980,9 @@ namespace tcp_to_udp
             Console.WriteLine("offset_alternate: " + offset.p_xyz + " " + offset.e);
             for (int i = 0; i < stepper_frames.Length; i++)
             {
-                if (stepper_frames[i].kinematic)
+                // точка траектории — только кадр движения; кинематическая команда без координат (M588 …)
+                // идёт как команда, иначе её нулевые координаты стали бы точкой X0 Y0 Z0
+                if (stepper_frames[i].kinematic && stepper_frames[i].movement)
                 {
                     if (kinematic_count == 0)
                     {

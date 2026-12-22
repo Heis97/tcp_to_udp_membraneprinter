@@ -267,7 +267,9 @@ namespace tcp_to_udp
             if (prog.Count > 0) prog.Add(new StepperFrame(0, 1, board2_active ? 1 : 0, 0, 0, 0));   // ждать обе платы
             print_mask = mask;
             tool_active = lead;
-            var m = new StepperFrame(1, 588, "K" + z_mask_of(1, mask) + " L" + e_mask_of(1, mask), true);
+            // обычная команда, без ожидания (не кинематический кадр: у него нет координат, и путь
+            // start_alternate_prog принял бы его за точку траектории X0 Y0 Z0 — каретка ехала в ноль)
+            var m = new StepperFrame(1, 588, "K" + z_mask_of(1, mask) + " L" + e_mask_of(1, mask), false, 0);
             m.mirror2 = true;
             m.body2 = "K" + z_mask_of(2, mask) + " L" + e_mask_of(2, mask);
             prog.Add(m);
