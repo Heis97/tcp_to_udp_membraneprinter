@@ -1556,13 +1556,16 @@ namespace tcp_to_udp
         public bool[] nozzle_hit_ok;
         public double calib_vel = 1.0;          // скорость поиска луча, мм/с (головки 4–6, плата 1 с лазером)
         public double calib_vel_board2 = 0.3;   // головки 1–3: плату 2 останавливает шлюз по сети — медленнее
-        // калибровка: поиск оси сопла по Y (луч один, вдоль X). Сопло опускается на calib_y_depth ниже
-        // точки, где оно задело луч, и каретка проходит луч по Y с обеих сторон; ось = середина.
-        // calib_y_span — на сколько отходить от номинальной Y в каждую сторону, мм (0 — без поиска оси, только Z)
+        // калибровка (луч один, вдоль X): сначала сопло ищется по Y — «змейка»: проход по Y поперёк луча
+        // от номинала −calib_y_span до +calib_y_span, после каждого прохода без перекрытия Z вниз на
+        // calib_z_step; затем края по Y с двух сторон (ось = середина); затем Z над осью.
+        // calib_y_span — на сколько отходить от номинальной Y в каждую сторону, мм (0 — без поиска по Y, только Z)
         public double calib_y_span = 3.0;
-        public double calib_y_depth = 0.8;      // мм ниже касания луча — где луч пересекает тело сопла
-        public double calib_y_vel = 1.0;        // скорость поиска по Y, мм/с
-        public double calib_z_clear = 0.5;      // мм над касанием луча — откуда точный поиск Z над осью
+        public double calib_z_step = 0.5;       // шаг опускания между проходами змейки, мм
+        public double calib_y_sweep_vel = 4.0;  // скорость прохода змейки, мм/с
+        public double calib_y_depth = 0.3;      // после находки ещё ниже, мм — чтобы луч пересекал тело сопла
+        public double calib_y_vel = 1.0;        // скорость точного поиска краёв по Y, мм/с
+        public double calib_z_clear = 0.5;      // запас над последним проходом без перекрытия — откуда точный поиск Z
         public double[] nozzle_y_axis;          // результат: машинная Y оси сопла на луче (для контроля)
         // расстояние «луч → стол» каждой головки: машинная Z касания стола минус nozzle_z_hit (M656)
         public double[] table_dz;
@@ -1793,7 +1796,9 @@ namespace tcp_to_udp
                 table_dz_ok = r;
             }
             if (calib_y_span < 0) calib_y_span = 0;
-            if (calib_y_depth <= 0) calib_y_depth = 0.8;
+            if (calib_y_depth < 0) calib_y_depth = 0.3;
+            if (calib_z_step <= 0) calib_z_step = 0.5;
+            if (calib_y_sweep_vel <= 0) calib_y_sweep_vel = 4.0;
             if (calib_y_vel <= 0) calib_y_vel = 1.0;
             if (calib_z_clear <= 0) calib_z_clear = 0.5;
             if (calib_vel <= 0) calib_vel = 1.0;

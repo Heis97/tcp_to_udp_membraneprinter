@@ -375,21 +375,30 @@ namespace tcp_to_udp
         }
 
         //---------------- калибровка высот сопел лазером ----------------
-        // Луч один и идёт вдоль X мимо всех головок. Для каждой головки h по очереди (в маске только она):
-        //  1. к лучу: каретка в (calibrate_nossle_x[0] − head_pitch_x[h], calibrate_nossle_y[0] − head_pitch_y[h]),
+        // Луч один и идёт вдоль X мимо всех головок. Тонкое сопло, опускаемое по Z в номинальной Y, легко
+        // проходит мимо луча, поэтому сначала ищется Y. Для каждой головки h по очереди (в маске только она):
+        //  1. к лучу: X = calibrate_nossle_x[0] − head_pitch_x[h], Y = номинал − calib_y_span,
         //     Z = calibrate_nossle_z[0] (над лучом);
-        //  2. грубо Z: опускание до перекрытия луча (не ниже calibrate_nossle_z[1]) → z1;
-        //  3. ось по Y (если calib_y_span > 0): сопло на calib_y_depth ниже z1, каретка отходит на
-        //     calib_y_span в −Y, идёт в +Y до перекрытия → y1; отходит в +Y, идёт в −Y до перекрытия → y2;
-        //     ось сопла yc = (y1 + y2) / 2 (запаздывание датчика с двух сторон одинаково и сокращается);
-        //  4. точно Z: подъём на calib_z_clear над z1, Y = yc, опускание до перекрытия → nozzle_z_hit[h].
+        //  2. змейка: проход по Y через номинал на другую сторону (±calib_y_span) с поиском (C1); не перекрыло —
+        //     Z вниз на calib_z_step и проход обратно; и так до перекрытия, но не ниже calibrate_nossle_z[1].
+        //     Перекрыло на Z = zf — кончик сопла ниже луча не больше чем на calib_z_step;
+        //  3. края по Y (если calib_y_span > 0): Z на calib_y_depth ниже zf, отход в −Y, медленно в +Y до
+        //     перекрытия → y1; отход в +Y, в −Y до перекрытия → y2; ось сопла yc = (y1 + y2) / 2
+        //     (запаздывание датчика с двух сторон одинаково и сокращается);
+        //  4. точно Z: подъём на calib_z_clear выше последнего прохода без перекрытия (zf + calib_z_step),
+        //     Y = yc, опускание до перекрытия → nozzle_z_hit[h].
+        // calib_y_span = 0 — без поиска по Y: Z опускается в номинальной Y до перекрытия (как раньше).
         // Поиск по Y останавливает плата 1 сама; Z головок 1–3 (плата 2) — шлюз по сети, поэтому
         // для них скорость calib_vel_board2. Флаг поиска платы 1 (M589 C1) перед каждым поиском
         // взводится только после того, как телеметрия показала C0 — чтобы не поймать старое «найдено».
         const int ST_NEXT = 0, ST_TO_BEAM = 1, ST_Z1_START = 2, ST_Z1_RUN = 3, ST_Z1_HIT = 4,
                   ST_YA_START = 5, ST_YA_RUN = 6, ST_YA_HIT = 7, ST_YB_START = 8, ST_YB_RUN = 9, ST_YB_HIT = 10,
-                  ST_Z2_START = 11, ST_Z2_RUN = 12, ST_Z2_HIT = 13, ST_RAISED = 14;
+                  ST_Z2_START = 11, ST_Z2_RUN = 12, ST_Z2_HIT = 13, ST_RAISED = 14,
+                  ST_SW_START = 15, ST_SW_RUN = 16, ST_SW_HIT = 17;
         double calib_z1 = 0, calib_ya = 0, calib_yn = 0;
+        double calib_sw_z = 0;      // Z текущего прохода змейки
+        int calib_sw_dir = 1;       // направление прохода: +1 — из −Y в +Y
+        int calib_sw_n = 0;         // номер прохода (0 — первый, на calibrate_nossle_z[0])
 
         void start_calibration(int n)
         {
@@ -407,7 +416,7 @@ namespace tcp_to_udp
             printer.calibrating_nossle = true;
             calib_t = DateTime.Now.Ticks;
             Console.WriteLine("Калибровка высот сопел: головки " + string.Join(", ", calib_queue.Select(h => (h + 1).ToString())) +
-                (s.calib_y_span > 0 ? " (с поиском оси по Y ±" + inv(s.calib_y_span) + " мм)" : " (только Z)"));
+                (s.calib_y_span > 0 ? " (сначала Y: змейка ±" + inv(s.calib_y_span) + " мм, шаг Z " + inv(s.calib_z_step) + " мм)" : " (только Z)"));
         }
 
         void calib_next_stage(int stage)
@@ -430,7 +439,12 @@ namespace tcp_to_udp
             printer.start_alternate_prog(prog.ToArray());
         }
 
-        bool search_stage(int st) { return st == ST_Z1_RUN || st == ST_YA_RUN || st == ST_YB_RUN || st == ST_Z2_RUN; }
+        bool search_stage(int st)
+        {
+            return st == ST_Z1_RUN || st == ST_SW_RUN || st == ST_YA_RUN || st == ST_YB_RUN || st == ST_Z2_RUN;
+        }
+        // Y головки calib_head на стороне dir от номинала
+        double calib_side(int dir) { return calib_yn + dir * printer.settins_string!.calib_y_span; }
 
         void calib_fail(string why)
         {
@@ -488,22 +502,76 @@ namespace tcp_to_udp
                     calib_next_stage(ST_TO_BEAM);
                     break;
 
-                case ST_TO_BEAM:                          // к лучу: над ним, в номинальной Y
+                case ST_TO_BEAM:                          // к лучу: над ним; с поиском по Y — сбоку (номинал − span)
                     if (!idle) return;
                     {
                         printer.cur_coordinate_system = StepperPrinter.coordinate_system.INTERNAL;
                         printer.offset_frame = printer.comp_offset(printer.cur_coordinate_system);
                         calib_yn = s.calibrate_nossle_y[0] - s.head_pitch_y[h];
-                        var z0 = s.calibrate_nossle_z[0];
+                        calib_sw_dir = 1;
+                        calib_sw_n = 0;
+                        calib_sw_z = s.calibrate_nossle_z[0];
+                        var y0 = s.calib_y_span > 0 ? calib_side(-1) : calib_yn;
                         var cur = printer.cur_frame.p_xyz;
-                        var zt = Math.Max(z0, cur.z);
-                        calib_move("C0", (cur.x, cur.y, zt, printer.jog_xyz_vel), (x, calib_yn, zt, printer.jog_xyz_vel),
-                                   (x, calib_yn, z0, printer.jog_xyz_vel));
+                        var zt = Math.Max(calib_sw_z, cur.z);
+                        calib_move("C0", (cur.x, cur.y, zt, printer.jog_xyz_vel), (x, y0, zt, printer.jog_xyz_vel),
+                                   (x, y0, calib_sw_z, printer.jog_xyz_vel));
                     }
-                    calib_next_stage(ST_Z1_START);
+                    calib_next_stage(s.calib_y_span > 0 ? ST_SW_START : ST_Z1_START);
                     break;
 
-                case ST_Z1_START:                         // грубо: Z вниз до перекрытия луча
+                case ST_SW_START:                         // проход змейки на другую сторону с поиском
+                    if (!idle || printer.calibr_z != 0) return;
+                    if (printer.beam_blocked == 1)
+                    {
+                        calib_fail("сбоку от сопла (Y " + inv(printer.motor_mm(1)) + ", Z " + inv(calib_sw_z) +
+                                   ") луч перекрыт — увеличьте calib_y_span или проверьте, что луч ничем не загорожен");
+                        return;
+                    }
+                    calib_hit_seen = false;
+                    { var c = printer.cur_frame.p_xyz; calib_move("C1", (c.x, calib_side(calib_sw_dir), c.z, s.calib_y_sweep_vel)); }
+                    calib_next_stage(ST_SW_RUN);
+                    break;
+
+                case ST_SW_RUN:                           // проход без перекрытия — ниже на шаг и обратно
+                    if (!idle) return;
+                    {
+                        var zn = calib_sw_z - s.calib_z_step;
+                        if (zn < s.calibrate_nossle_z[1])
+                        {
+                            calib_fail("змейка дошла до Z " + inv(s.calibrate_nossle_z[1]) + ", луч не перекрыт — сопло выше луча " +
+                                       "(опустите calibrate_nossle_z[1]) или в стороне по Y дальше calib_y_span (проверьте head_pitch_y)");
+                            return;
+                        }
+                        calib_sw_z = zn;
+                        calib_sw_dir = -calib_sw_dir;
+                        calib_sw_n++;
+                        var c = printer.cur_frame.p_xyz;
+                        calib_move("C0", (c.x, c.y, calib_sw_z, vz));
+                    }
+                    calib_next_stage(ST_SW_START);
+                    break;
+
+                case ST_SW_HIT:                           // змейка задела сопло на Z прохода
+                    if (!settled) return;
+                    if (calib_sw_n == 0)
+                    {
+                        calib_fail("сопло перекрыло луч уже на первом проходе (Z " + inv(calib_sw_z) +
+                                   ") — неизвестно, где кончик; поднимите calibrate_nossle_z[0]");
+                        return;
+                    }
+                    calib_z1 = calib_sw_z;
+                    Console.WriteLine("Головка " + (h + 1) + ": змейка — сопло на Y " + inv(printer.motor_mm(1)) + ", Z " + inv(calib_z1) +
+                                      " (проход " + (calib_sw_n + 1) + ")");
+                    {                                     // чуть ниже и в сторону −Y — к поиску краёв
+                        var c = printer.cur_frame.p_xyz;
+                        var zd = calib_z1 - s.calib_y_depth;
+                        calib_move("C0", (c.x, c.y, zd, vz), (c.x, calib_side(-1), zd, printer.jog_xyz_vel));
+                    }
+                    calib_next_stage(ST_YA_START);
+                    break;
+
+                case ST_Z1_START:                         // без поиска по Y: Z вниз в номинальной Y до перекрытия
                     if (!idle || printer.calibr_z != 0) return;
                     if (printer.beam_blocked == 1) { calib_fail("луч перекрыт ещё над ним (Z " + inv(s.calibrate_nossle_z[0]) + ") — поднимите calibrate_nossle_z[0]"); return; }
                     calib_hit_seen = false;
@@ -516,42 +584,30 @@ namespace tcp_to_udp
                     calib_fail("луч не перекрыт до Z " + inv(s.calibrate_nossle_z[1]));
                     break;
 
-                case ST_Z1_HIT:                           // грубая Z найдена
+                case ST_Z1_HIT:                           // без поиска по Y: это и есть результат
                     if (!settled) return;
-                    calib_z1 = printer.head_z_mm(h);
-                    Console.WriteLine("Головка " + (h + 1) + ": грубо — луч на Z " + inv(calib_z1));
-                    if (s.calib_y_span <= 0)              // поиск оси выключен — грубая Z и есть результат
-                    {
-                        calib_save(calib_z1, double.NaN);
-                        raise_after_calib();
-                        return;
-                    }
-                    {                                     // ниже на calib_y_depth и в сторону −Y
-                        var c = printer.cur_frame.p_xyz;
-                        var zd = c.z - s.calib_y_depth;
-                        calib_move("C0", (c.x, c.y, zd, vz), (c.x, calib_yn - s.calib_y_span, zd, printer.jog_xyz_vel));
-                    }
-                    calib_next_stage(ST_YA_START);
+                    calib_save(printer.head_z_mm(h), double.NaN);
+                    raise_after_calib();
                     break;
 
                 case ST_YA_START:                         // из −Y в +Y до перекрытия
                     if (!idle || printer.calibr_z != 0) return;
                     if (printer.beam_blocked == 1) { calib_fail("в стороне (Y − " + inv(s.calib_y_span) + ") луч всё ещё перекрыт — увеличьте calib_y_span"); return; }
                     calib_hit_seen = false;
-                    { var c = printer.cur_frame.p_xyz; calib_move("C1", (c.x, calib_yn + s.calib_y_span, c.z, s.calib_y_vel)); }
+                    { var c = printer.cur_frame.p_xyz; calib_move("C1", (c.x, calib_side(1), c.z, s.calib_y_vel)); }
                     calib_next_stage(ST_YA_RUN);
                     break;
 
                 case ST_YA_RUN:
                 case ST_YB_RUN:
                     if (!idle) return;
-                    calib_fail("проход по Y без перекрытия луча — сопло не дошло до луча (увеличьте calib_y_depth) или ось дальше calib_y_span");
+                    calib_fail("проход по Y без перекрытия луча, хотя змейка его нашла — сопло на краю луча (увеличьте calib_y_depth)");
                     break;
 
                 case ST_YA_HIT:                           // край 1 найден — в сторону +Y
                     if (!settled) return;
                     calib_ya = printer.motor_mm(1);
-                    { var c = printer.cur_frame.p_xyz; calib_move("C0", (c.x, calib_yn + s.calib_y_span, c.z, printer.jog_xyz_vel)); }
+                    { var c = printer.cur_frame.p_xyz; calib_move("C0", (c.x, calib_side(1), c.z, printer.jog_xyz_vel)); }
                     calib_next_stage(ST_YB_START);
                     break;
 
@@ -559,7 +615,7 @@ namespace tcp_to_udp
                     if (!idle || printer.calibr_z != 0) return;
                     if (printer.beam_blocked == 1) { calib_fail("в стороне (Y + " + inv(s.calib_y_span) + ") луч всё ещё перекрыт — увеличьте calib_y_span"); return; }
                     calib_hit_seen = false;
-                    { var c = printer.cur_frame.p_xyz; calib_move("C1", (c.x, calib_yn - s.calib_y_span, c.z, s.calib_y_vel)); }
+                    { var c = printer.cur_frame.p_xyz; calib_move("C1", (c.x, calib_side(-1), c.z, s.calib_y_vel)); }
                     calib_next_stage(ST_YB_RUN);
                     break;
 
@@ -578,7 +634,7 @@ namespace tcp_to_udp
                         }
                         s.nozzle_y_axis[h] = yc;
                         var c = printer.cur_frame.p_xyz;
-                        var zu = calib_z1 + s.calib_z_clear;
+                        var zu = calib_z1 + s.calib_z_step + s.calib_z_clear;   // выше прохода, где луч был цел
                         calib_move("C0", (c.x, c.y, zu, vz), (c.x, yc, zu, printer.jog_xyz_vel));
                     }
                     calib_next_stage(ST_Z2_START);
@@ -586,7 +642,7 @@ namespace tcp_to_udp
 
                 case ST_Z2_START:                         // точно: Z вниз над осью до перекрытия
                     if (!idle || printer.calibr_z != 0) return;
-                    if (printer.beam_blocked == 1) { calib_fail("над осью (Z " + inv(calib_z1 + s.calib_z_clear) + ") луч перекрыт — увеличьте calib_z_clear"); return; }
+                    if (printer.beam_blocked == 1) { calib_fail("над осью (Z " + inv(calib_z1 + s.calib_z_step + s.calib_z_clear) + ") луч перекрыт — увеличьте calib_z_clear"); return; }
                     calib_hit_seen = false;
                     { var c = printer.cur_frame.p_xyz; calib_move("C1", (c.x, c.y, s.calibrate_nossle_z[1], vz)); }
                     calib_next_stage(ST_Z2_RUN);
