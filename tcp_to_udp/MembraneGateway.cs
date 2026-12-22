@@ -377,7 +377,8 @@ namespace tcp_to_udp
         //---------------- калибровка высот сопел лазером ----------------
         // Луч один и идёт вдоль X мимо всех головок. Тонкое сопло, опускаемое по Z в номинальной Y, легко
         // проходит мимо луча, поэтому сначала ищется Y. Для каждой головки h по очереди (в маске только она):
-        //  1. к лучу: X = calibrate_nossle_x[0] − head_pitch_x[h], Y = номинал − calib_y_span,
+        //  1. к лучу: X = calibrate_nossle_x[0] — одна для всех головок (луч идёт вдоль X через все сопла:
+        //     при одном X каретки каждое сопло пересекает луч в своём месте), Y = номинал − calib_y_span,
         //     Z = calibrate_nossle_z[0] (над лучом);
         //  2. змейка: проход по Y через номинал на другую сторону (±calib_y_span) с поиском (C1); не перекрыло —
         //     Z вниз на calib_z_step и проход обратно; и так до перекрытия, но не ниже calibrate_nossle_z[1].
@@ -483,7 +484,7 @@ namespace tcp_to_udp
             bool idle = printer.prog_state == StepperPrinter.programm_state.STOP;
             bool settled = DateTime.Now.Ticks - calib_t >= TimeSpan.TicksPerSecond / 3 && !(printer.board2_active && printer.all_steps2 == 1);
             var vz = hb == 2 ? s.calib_vel_board2 : s.calib_vel;
-            var x = s.calibrate_nossle_x[0] - s.head_pitch_x[h];
+            var x = s.calibrate_nossle_x[0];          // одна X для всех: шаг головок по X не нужен
 
             switch (calib_stage)
             {
