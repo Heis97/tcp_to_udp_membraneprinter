@@ -492,7 +492,8 @@ namespace tcp_to_udp
             if (!commands_load || printer_work) return;
             bool idle = printer.prog_state == StepperPrinter.programm_state.STOP;
             bool settled = DateTime.Now.Ticks - calib_t >= TimeSpan.TicksPerSecond / 3 && !(printer.board2_active && printer.all_steps2 == 1);
-            var vz = hb == 2 ? s.calib_vel_board2 : s.calib_vel;
+            var vz = hb == 2 ? s.calib_vel_board2 : s.calib_vel;          // Z с поиском луча
+            var vzm = Math.Min(s.calib_z_move_vel, printer.jog_xyz_vel);  // Z без поиска
             var x = s.calibrate_nossle_x[0];          // одна X для всех: шаг головок по X не нужен
 
             switch (calib_stage)
@@ -541,8 +542,8 @@ namespace tcp_to_udp
                         var y0 = s.calib_y_span > 0 ? calib_side(-1) : calib_yn;
                         var cur = printer.cur_frame.p_xyz;
                         var zt = Math.Max(calib_sw_z, cur.z);
-                        calib_move(calib_off(), (cur.x, cur.y, zt, printer.jog_xyz_vel), (x, y0, zt, printer.jog_xyz_vel),
-                                   (x, y0, calib_sw_z, printer.jog_xyz_vel));
+                        calib_move(calib_off(), (cur.x, cur.y, zt, vzm), (x, y0, zt, printer.jog_xyz_vel),
+                                   (x, y0, calib_sw_z, vzm));
                     }
                     calib_next_stage(s.calib_y_span > 0 ? ST_SW_START : ST_Z1_START);
                     break;
@@ -574,7 +575,7 @@ namespace tcp_to_udp
                         calib_sw_dir = -calib_sw_dir;
                         calib_sw_n++;
                         var c = printer.cur_frame.p_xyz;
-                        calib_move(calib_off(), (c.x, c.y, calib_sw_z, vz));
+                        calib_move(calib_off(), (c.x, c.y, calib_sw_z, vzm));
                     }
                     calib_next_stage(ST_SW_START);
                     break;
@@ -593,7 +594,7 @@ namespace tcp_to_udp
                     {                                     // чуть ниже и в сторону −Y — к поиску краёв
                         var c = printer.cur_frame.p_xyz;
                         var zd = Math.Max(calib_z1 - s.calib_y_depth, s.calibrate_nossle_z[1]);
-                        calib_move(calib_off(), (c.x, c.y, zd, vz), (c.x, calib_side(-1), zd, printer.jog_xyz_vel));
+                        calib_move(calib_off(), (c.x, c.y, zd, vzm), (c.x, calib_side(-1), zd, printer.jog_xyz_vel));
                     }
                     calib_next_stage(ST_YA_START);
                     break;
@@ -663,7 +664,7 @@ namespace tcp_to_udp
                         var c = printer.cur_frame.p_xyz;
                         // выше прохода, где луч был цел, но не выше calibrate_nossle_z[0]
                         var zu = Math.Min(calib_z1 + s.calib_z_step + s.calib_z_clear, s.calibrate_nossle_z[0]);
-                        calib_move(calib_off(), (c.x, c.y, zu, vz), (c.x, yc, zu, printer.jog_xyz_vel));
+                        calib_move(calib_off(), (c.x, c.y, zu, vzm), (c.x, yc, zu, printer.jog_xyz_vel));
                     }
                     calib_next_stage(ST_Z2_START);
                     break;
@@ -717,7 +718,8 @@ namespace tcp_to_udp
             var s = printer.settins_string!;
             var c = printer.cur_frame.p_xyz;
             // подъём только до calibrate_nossle_z[0] (выше может не быть места)
-            calib_move(calib_off(), (c.x, c.y, Math.Max(s.calibrate_nossle_z[0], c.z), printer.jog_xyz_vel));
+            calib_move(calib_off(), (c.x, c.y, Math.Max(s.calibrate_nossle_z[0], c.z),
+                                     Math.Min(s.calib_z_move_vel, printer.jog_xyz_vel)));
             calib_next_stage(ST_RAISED);
         }
 

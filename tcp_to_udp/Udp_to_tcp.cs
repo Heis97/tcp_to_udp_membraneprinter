@@ -1557,6 +1557,9 @@ namespace tcp_to_udp
         public bool[] nozzle_hit_ok;
         public double calib_vel = 1.0;          // скорость поиска луча, мм/с (головки 4–6, плата 1 с лазером)
         public double calib_vel_board2 = 0.3;   // головки 1–3: плату 2 останавливает шлюз по сети — медленнее
+        // калибровка: Z без поиска луча (подъёмы, опускание между проходами змейки), мм/с;
+        // не быстрее скорости ручного перемещения. С поиском — calib_vel / calib_vel_board2
+        public double calib_z_move_vel = 10.0;
         // калибровка (луч один, вдоль X): сначала сопло ищется по Y — «змейка»: проход по Y поперёк луча
         // от номинала −calib_y_span до +calib_y_span, после каждого прохода без перекрытия Z вниз на
         // calib_z_step; затем края по Y с двух сторон (ось = середина); затем Z над осью.
@@ -1806,6 +1809,7 @@ namespace tcp_to_udp
             if (calib_y_vel <= 0) calib_y_vel = 1.0;
             if (calib_z_clear <= 0) calib_z_clear = 0.5;
             if (calib_vel <= 0) calib_vel = 1.0;
+            if (calib_z_move_vel <= 0) calib_z_move_vel = 10.0;
             if (calib_vel_board2 <= 0) calib_vel_board2 = 0.3;
             if (table_vel <= 0) table_vel = 20;
             if (calibrate_nossle_x == null || calibrate_nossle_x.Length < 3) calibrate_nossle_x = new double[] { 0, 0, 0 };
