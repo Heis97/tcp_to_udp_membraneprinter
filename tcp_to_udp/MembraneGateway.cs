@@ -768,7 +768,7 @@ namespace tcp_to_udp
             save_printer_settings();
             Console.WriteLine("Головка " + (h + 1) + ": сопло перекрыло луч на Z " + inv(z_hit) +
                               (double.IsNaN(y_axis) ? "" : " над осью Y " + inv(y_axis)) +
-                              ", касание стола Z " + inv(printer.nozzle_table(h)) +
+                              ", касание стола Z " + inv(printer.nozzle_table_laser(h)) +
                               (printer.table_ok(h) ? "" : " (луч → стол не измерено у этой головки)") +
                               ", поправка " + inv(printer.nozzle_dz(h)));
             push_offsets();

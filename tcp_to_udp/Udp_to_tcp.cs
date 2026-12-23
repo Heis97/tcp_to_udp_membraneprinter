@@ -407,6 +407,9 @@ namespace tcp_to_udp
             else if (command.Contains("M612"))//set_zero
             {
                 var val = vals_from_command_d(com_board, 8);
+                // девятое число 1 — запомнить и высоты выбранных головок (каждая выставлена вручную к своей точке)
+                var nargs = com_board.Replace("  ", " ").Trim().Split(' ').Length - 1;
+                var keep_heads = nargs >= 9 && vals_from_command_d(com_board, 9)[8] == 1 && val[6] == 1;
                 //printer.offset_zero_pos[printer.tool_active] = 
 
                 var cur_fr = printer.cur_frame.clone();
@@ -425,6 +428,12 @@ namespace tcp_to_udp
                 if (z_en == 1) printer.offset_zero_pos[printer.tool_active].p_xyz.z = cur_fr.p_xyz.z - z;
 
                 printer.tool_calibrated_manual[printer.tool_active] = true;
+                if (keep_heads && printer.capture_manual_heights() > 0)
+                {
+                    save_printer_settings();
+                    if (!printer.manual_heights_active())
+                        Console.WriteLine("Высоты головок действуют при печати в ручной СК (M641 0)");
+                }
                 printer.offset_frame = printer.comp_offset(printer.cur_coordinate_system);
 
             }
@@ -540,11 +549,15 @@ namespace tcp_to_udp
             else if (command.Contains("M641"))
             {
                 var val = val_from_command(com_board);
+                var manual_was = printer.manual_heights_active();
                 switch (val)
                 {
                     case 0: printer.dest_coordinate_system = StepperPrinter.coordinate_system.MANUAL; printer.cur_coordinate_system = StepperPrinter.coordinate_system.MANUAL; Console.WriteLine(printer.cur_coordinate_system); break;
                     case 1: printer.dest_coordinate_system = StepperPrinter.coordinate_system.AUTO; printer.cur_coordinate_system = StepperPrinter.coordinate_system.AUTO; break;
                 }
+                // высоты печати сменились (ручные ↔ лазер) — головки выровняются перед первым перемещением
+                if (manual_was != printer.manual_heights_active() && StepperPrinter.heads_in(printer.print_mask) > 1)
+                    printer.mask_aligned = false;
             }
             else if (command.Contains("M642"))
             {
@@ -1560,6 +1573,10 @@ namespace tcp_to_udp
         // калибровка лазером: машинная Z, при которой сопло перекрывает луч; ok — значение есть
         public double[] nozzle_z_hit;
         public bool[] nozzle_hit_ok;
+        // высоты головок, выставленные вручную («Установить 0 здесь»): машинная Z; ok — значение есть.
+        // Действуют при печати в ручной СК (M641 0)
+        public double[] z_manual;
+        public bool[] z_manual_ok;
         public double calib_vel = 1.0;          // скорость поиска луча, мм/с (головки 4–6, плата 1 с лазером)
         public double calib_vel_board2 = 0.3;   // головки 1–3: плату 2 останавливает шлюз по сети — медленнее
         // калибровка: Z без поиска луча (подъёмы, опускание между проходами змейки), мм/с;
@@ -1805,6 +1822,13 @@ namespace tcp_to_udp
                 var r = new bool[H];
                 for (int i = 0; i < H; i++) r[i] = nozzle_hit_ok != null && i < nozzle_hit_ok.Length && nozzle_hit_ok[i];
                 nozzle_hit_ok = r;
+            }
+            z_manual = DH(z_manual, 0);
+            if (z_manual_ok == null || z_manual_ok.Length < H)
+            {
+                var r = new bool[H];
+                for (int i = 0; i < H; i++) r[i] = z_manual_ok != null && i < z_manual_ok.Length && z_manual_ok[i];
+                z_manual_ok = r;
             }
             nozzle_y_axis = DH(nozzle_y_axis, 0);
             table_dz = DH(table_dz, 0);

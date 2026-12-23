@@ -188,21 +188,72 @@ namespace tcp_to_udp
             var r = table_ref();
             return r >= 0 ? settins_string!.table_dz[r] : 0;
         }
-        // машинная Z головки h, при которой сопло на столе (без луча измерений — на луче)
-        public double nozzle_table(int h) { return nozzle_hit(h) + table_dz_eff(h); }
+        // машинная Z головки h, при которой сопло на столе, по калибровке лазером (без луча измерений — на луче)
+        public double nozzle_table_laser(int h) { return nozzle_hit(h) + table_dz_eff(h); }
+
+        // Высоты, выставленные вручную («Установить 0 здесь», M612 … 1): z_manual[h] — машинная Z головки h
+        // в момент нажатия. Действуют при печати в ручной СК (M641 0), если они есть у всех головок маски;
+        // иначе — калибровка лазером. Разница высот головок при печати = разница, выставленная вручную.
+        bool manual_ok(int h)
+        {
+            var s = settins_string;
+            return s != null && s.z_manual_ok != null && s.z_manual != null && h >= 0 && h < s.z_manual_ok.Length
+                   && h < s.z_manual.Length && s.z_manual_ok[h];
+        }
+        public bool manual_heights_active()
+        {
+            if (dest_coordinate_system != coordinate_system.MANUAL) return false;
+            int n = 0;
+            for (int h = 0; h < HEADS; h++)
+                if (in_mask(h, print_mask)) { if (!manual_ok(h)) return false; n++; }
+            return n > 0;
+        }
+        // машинная Z головки h, на которой она печатает Z = 0 (по ней выравниваются головки и считаются кадры)
+        public double nozzle_table(int h)
+        {
+            return manual_heights_active() && manual_ok(h) ? settins_string!.z_manual[h] : nozzle_table_laser(h);
+        }
+
+        // «Установить 0 здесь» с запоминанием высот: текущие машинные Z выбранных головок (на отбазированных
+        // платах) — их высоты печати в ручной СК. Головки уже стоят как надо — выравнивать не нужно.
+        // Возвращает, сколько головок запомнено.
+        public int capture_manual_heights()
+        {
+            var s = settins_string;
+            if (s == null) return 0;
+            int n = 0, miss = 0;
+            var log = new List<string>();
+            for (int h = 0; h < HEADS; h++)
+            {
+                if (!in_mask(h, print_mask)) continue;
+                var b = head_board(h);
+                if ((b == 2 && !board2_active) || (b == 1 && !homed1) || (b == 2 && !homed2)) { miss++; continue; }
+                s.z_manual[h] = Math.Round(head_z_mm(h), 4);
+                s.z_manual_ok[h] = true;
+                log.Add((h + 1) + ": Z " + s.z_manual[h].ToString(CultureInfo.InvariantCulture));
+                n++;
+            }
+            // головки не из маски забываем: их высоты выставлялись под другой ноль
+            for (int h = 0; h < HEADS; h++) if (!in_mask(h, print_mask)) s.z_manual_ok[h] = false;
+            if (miss == 0 && n > 0) mask_aligned = true;
+            Console.WriteLine(n > 0 ? "Ноль здесь: высоты головок запомнены (" + string.Join(", ", log) + ")" +
+                                      (miss > 0 ? "; " + miss + " головок пропущено — их плата не отбазирована" : "")
+                                    : "Ноль здесь: высоты не запомнены — платы выбранных головок не отбазированы (Home)");
+            return n;
+        }
 
         // поправка Z головки относительно опорной при печати, мм (её показывает пульт)
         public double nozzle_dz(int h)
         {
             var r = hit_ref();
-            return r >= 0 ? nozzle_table(h) - nozzle_table(r) : 0;
+            return r >= 0 ? nozzle_table_laser(h) - nozzle_table_laser(r) : 0;
         }
         public void set_nozzle_dz(int h, double dz)
         {
             var s = settins_string;
             if (s == null || h < 0 || h >= HEADS) return;
             var r = hit_ref();
-            double base_z = r >= 0 ? nozzle_table(r) : 0;
+            double base_z = r >= 0 ? nozzle_table_laser(r) : 0;
             if (r < 0) { s.nozzle_z_hit[0] = 0; s.nozzle_hit_ok[0] = true; base_z = table_dz_eff(0); }
             s.nozzle_z_hit[h] = base_z + dz - table_dz_eff(h);
             s.nozzle_hit_ok[h] = true;
@@ -220,7 +271,7 @@ namespace tcp_to_udp
                 offset_nossle[h].p_xyz = new Point3d_GL(
                     s.calibrate_nossle_x[0] - s.head_pitch_x[h],
                     s.calibrate_nossle_y[0] - s.head_pitch_y[h],
-                    nozzle_table(h));
+                    nozzle_table_laser(h));
             }
         }
 
