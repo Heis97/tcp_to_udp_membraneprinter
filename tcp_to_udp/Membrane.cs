@@ -33,6 +33,23 @@ namespace tcp_to_udp
         public bool homed2 = false;                  // то же для платы 2
         public double table_vel = 20;                // скорость поворота стола по умолчанию, °/с
         public int beam_blocked = -1;                // луч лазера перекрыт (1) / свободен (0) / нет данных (-1)
+        // головки маски выровнены по Z (на одной высоте над столом). false — маску сменили без движения
+        // (M650 <маска> 0): перед первым перемещением start_alternate_prog сначала выровняет их
+        public bool mask_aligned = true;
+        public static int heads_in(int mask) { int n = 0; for (int h = 0; h < HEADS; h++) if ((mask >> h & 1) != 0) n++; return n; }
+
+        // Выравнивание головок маски без движения ведущей: остальные встают на её высоту над столом
+        // (Z ведущей + разница nozzle_table). Только головки маски, только на отбазированных платах.
+        public StepperFrame[] align_prog()
+        {
+            var lead = lead_of(print_mask);
+            if (lead < 0) return new StepperFrame[0];
+            var hb = head_board(lead);
+            if ((hb == 1 && !homed1) || (hb == 2 && !homed2)) return new StepperFrame[0];
+            var prog = mask_change_prog(print_mask, homed1, homed2, head_z_mm(lead), print_mask);
+            Console.WriteLine("Выравниваю головки " + mask_string() + " по Z ведущей " + (lead + 1) + " перед перемещением");
+            return prog;
+        }
 
         static StepperFrame[] new_frames(int n)
         {

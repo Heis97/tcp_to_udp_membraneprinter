@@ -91,7 +91,24 @@ namespace tcp_to_udp
             }
             load_commands(new[] { "num2 M588 K" + printer.z_mask_of(2, printer.print_mask) + " L" + printer.e_mask_of(2, printer.print_mask) });
             foreach (var c in servo_setting_commands(2)) load_commands(new[] { c });
+            foreach (var c in motor_current_commands(2)) load_commands(new[] { c });
             load_commands(new[] { "num2 M589 J" + (st.syr_end_trig_level != 0 ? 1 : 0) });
+        }
+
+        // ток драйверов TMC2209 (M906, мА RMS) по motor_current1/2: буквы осей прошивки для моторов 0..7 —
+        // X Y Z A B C U E (Octopus: M0..M7). 0 — не трогать
+        static readonly string[] MOTOR_AXIS = { "X", "Y", "Z", "A", "B", "C", "U", "E" };
+        List<string> motor_current_commands(int board)
+        {
+            var res = new List<string>();
+            var st = printer.settins_string;
+            var cur = st == null ? null : (board == 1 ? st.motor_current1 : st.motor_current2);
+            if (cur == null) return res;
+            var parts = new List<string>();
+            for (int i = 0; i < 8 && i < cur.Length; i++)
+                if (cur[i] > 0) parts.Add(MOTOR_AXIS[i] + cur[i]);
+            if (parts.Count > 0) res.Add("num" + board + " M906 " + string.Join(" ", parts));
+            return res;
         }
 
         // положения серво захвата (закрыто/открыто) для головок платы board: M587 I<серво> U<закр> O<откр>
@@ -214,7 +231,7 @@ namespace tcp_to_udp
             switch (code)
             {
                 case "M650":
-                    set_print_mask(iarg(1, printer.print_mask));
+                    set_print_mask(iarg(1, printer.print_mask), iarg(2, 1) != 0);
                     return true;
                 case "M620":                                   // совместимость: одна головка 0..5
                     {
@@ -337,7 +354,10 @@ namespace tcp_to_udp
         }
 
         // Смена набора головок. До базирования платы её головки по Z не двигаются — только маски.
-        void set_print_mask(int mask)
+        // M650 <маска> [1] — сменить головки и сразу выровнять их по Z (на высоту парковки), как раньше;
+        // M650 <маска> 0 — только сменить маску, без движения: выровнять головки (ведущая стоит, остальные
+        // встают на её высоту над столом) шлюз сам добавит перед первым же перемещением (align_before_move)
+        void set_print_mask(int mask, bool move_now = true)
         {
             mask &= (1 << StepperPrinter.HEADS) - 1;
             if (mask == 0)
@@ -345,11 +365,15 @@ namespace tcp_to_udp
                 Console.WriteLine("M650 0: не выбрано ни одной головки — пропущено");
                 return;
             }
-            bool move = mask != printer.print_mask && (printer.homed1 || printer.homed2);
-            var prog = printer.mask_change_prog(mask, printer.homed1, printer.homed2);
+            bool changed = mask != printer.print_mask;
+            bool move = move_now && changed && (printer.homed1 || printer.homed2);
+            var prog = printer.mask_change_prog(mask, move && printer.homed1, move && printer.homed2);
             printer.cur_coordinate_system = printer.dest_coordinate_system;
             printer.offset_frame = printer.comp_offset(printer.cur_coordinate_system);
-            Console.WriteLine("Печатают головки: " + printer.mask_string() + (move ? "" : " (без движения Z)"));
+            if (move) printer.mask_aligned = true;
+            else if (changed && !move_now) printer.mask_aligned = StepperPrinter.heads_in(mask) <= 1;
+            Console.WriteLine("Печатают головки: " + printer.mask_string() +
+                              (move ? "" : !move_now && !printer.mask_aligned ? " (без движения; по Z выровняются перед первым перемещением)" : " (без движения Z)"));
             if (move) printer.start_alternate_prog(prog);
             else
             {

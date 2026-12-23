@@ -1254,6 +1254,7 @@ namespace tcp_to_udp
                     " Z" + (i < st.soft_en1.Length && st.soft_en1[i] != 0 ? 1 : 0) +
                     "\n");
             }
+            foreach (var c in motor_current_commands(1)) _TCPserver1.pushBuffer_in(c + "\n");
             send_board2_settings();             // плата 2 (повторно — когда выйдет на связь)
             printer.table_vel = st.table_vel;
             printer.update_head_offsets();
@@ -1585,6 +1586,10 @@ namespace tcp_to_udp
         public int[] soft_en2 = { 0, 0, 0, 0, 0, 0, 0, 0 };
         // пауза между командами сервоприводам, мс (SG90 тянут ток при старте — двигаем по одному)
         public int servo_gap_ms = 400;
+        // ток драйверов TMC2209, мА (RMS), моторы 0..7 каждой платы; 0 — не менять (в прошивке 400).
+        // Шлюз отправляет M906 при загрузке настроек и когда плата 2 выходит на связь (EEPROM в прошивке нет)
+        public int[] motor_current1 = new int[8];
+        public int[] motor_current2 = new int[8];
         // серво прижима поворотного стола (плата 2, серво 3 и 4), тики по 10 мкс (150 = 1,5 мс — середина)
         public int[] table_clamp_close_pos = { 150, 150 };
         public int[] table_clamp_open_pos = { 150, 150 };
@@ -1772,6 +1777,9 @@ namespace tcp_to_udp
             if (soft_en1 == null || soft_en1.Length < 8) soft_en1 = I(soft_en1, 0);
             if (soft_en2 == null || soft_en2.Length < 8) soft_en2 = I2(soft_en2, 0);
             if (servo_gap_ms < 0) servo_gap_ms = 0;
+            int[] I8(int[] a) { var r = new int[8]; for (int i = 0; i < 8; i++) r[i] = (a != null && i < a.Length) ? Math.Max(0, Math.Min(2000, a[i])) : 0; return r; }
+            motor_current1 = I8(motor_current1);
+            motor_current2 = I8(motor_current2);
             if (table_clamp_close_pos == null || table_clamp_close_pos.Length < 2) table_clamp_close_pos = new[] { 150, 150 };
             if (table_clamp_open_pos == null || table_clamp_open_pos.Length < 2) table_clamp_open_pos = new[] { 150, 150 };
             // парковка, если не задана: на 2 мм ниже программного максимума Z (Z базируется вверх)
