@@ -37,6 +37,30 @@ namespace tcp_to_udp
         const long BOARD2_TIMEOUT_TICKS = 2 * TimeSpan.TicksPerSecond;
 
         int[] home_stage_prev = new int[3];
+        // Home по одному мотору (M587 I<z> H): плата 2 со старой прошивкой не понимает M589 X K Q и после Z
+        // базировала бы стол, поэтому пульт ищет ноль Z её головок по одному. Стадии базирования при этом нет —
+        // конец Home шлюз узнаёт по тому, что моторы платы поехали, а потом остановились.
+        bool[] home_direct_pending = new bool[3];
+        bool[] home_direct_seen_move = new bool[3];
+        long[] home_direct_t = new long[3];
+
+        // команда плате board от пульта: поиск нуля мотора Z головки?
+        void note_home_cmd(int board, string body)
+        {
+            if (!body.StartsWith("M587") || body.IndexOf(" H", StringComparison.Ordinal) < 0) return;
+            int motor = -1;
+            foreach (var t in body.Split(' '))
+                if (t.Length > 1 && t[0] == 'I') int.TryParse(t.Substring(1), out motor);
+            for (int h = 0; h < StepperPrinter.HEADS; h++)
+                if (StepperPrinter.head_board(h) == board && printer.z_motor(h) == motor)
+                {
+                    if (!home_direct_pending[board]) Console.WriteLine("Плата " + board + ": Home Z головок по одному");
+                    home_direct_pending[board] = true;
+                    home_direct_seen_move[board] = false;
+                    home_direct_t[board] = DateTime.Now.Ticks;
+                    return;
+                }
+        }
 
         // калибровка высот сопел
         List<int> calib_queue = new List<int>();
@@ -197,6 +221,19 @@ namespace tcp_to_udp
         // разбор общей части телеметрии: стадия базирования (send 0, последнее поле — «ZZEEs»)
         void membrane_board_state(int board, string[] vars, long cur_send)
         {
+            if (home_direct_pending[board] && vars.Length > 4 && vars[4].Length > 0)
+            {
+                bool moving = vars[4][0] == '1';                     // какие-то моторы платы шагают
+                if (moving) home_direct_seen_move[board] = true;
+                else if (home_direct_seen_move[board])
+                {
+                    home_direct_pending[board] = false;
+                    if (board == 1) printer.homed1 = true; else printer.homed2 = true;
+                    Console.WriteLine("Плата " + board + ": базирование Z завершено");
+                }
+                else if (DateTime.Now.Ticks - home_direct_t[board] > 30 * TimeSpan.TicksPerSecond)
+                    home_direct_pending[board] = false;              // так и не поехали — забыть
+            }
             if (cur_send != 0 || vars.Length < 14) return;
             var f = vars[13].Trim();
             if (f.Length == 0 || !char.IsDigit(f[f.Length - 1])) return;
