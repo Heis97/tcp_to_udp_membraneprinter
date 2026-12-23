@@ -219,6 +219,7 @@ namespace tcp_to_udp
                     {
                         //Console.WriteLine("add com1: " + command);
                         var com_board = command.Replace("num1", "").Trim();
+                        printer.note_direct_cmd(1, com_board);
                         commands1.Add(new Command(command_counter1, com_board));
                         command_counter1++;
                     }
@@ -232,6 +233,7 @@ namespace tcp_to_udp
                             continue;
                         }
                         var com_board = command.Replace("num2", "").Trim();
+                        printer.note_direct_cmd(2, com_board);
                         commands2.Add(new Command(command_counter2, com_board));
                         command_counter2++;
                     }

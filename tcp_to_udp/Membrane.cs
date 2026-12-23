@@ -38,6 +38,24 @@ namespace tcp_to_udp
         public bool mask_aligned = true;
         public static int heads_in(int mask) { int n = 0; for (int h = 0; h < HEADS; h++) if ((mask >> h & 1) != 0) n++; return n; }
 
+        // Команда плате board от пульта: ход Z головки из маски напрямую (M587 I<z> S<ход>, не S0) сдвигает её
+        // относительно остальных — перед следующим движением по траектории их надо выровнять снова
+        public void note_direct_cmd(int board, string body)
+        {
+            if (!mask_aligned || heads_in(print_mask) <= 1) return;   // уже ждём выравнивания / одна головка
+            if (!body.StartsWith("M587")) return;
+            int motor = -1; double s = 0; bool has_s = false;
+            foreach (var t in body.Split(' '))
+            {
+                if (t.Length < 2) continue;
+                if (t[0] == 'I') int.TryParse(t.Substring(1), out motor);
+                else if (t[0] == 'S') has_s = double.TryParse(t.Substring(1), NumberStyles.Float, CultureInfo.InvariantCulture, out s);
+            }
+            if (!has_s || s == 0 || motor < 0) return;
+            for (int h = 0; h < HEADS; h++)
+                if (in_mask(h, print_mask) && head_board(h) == board && z_motor(h) == motor) { mask_aligned = false; return; }
+        }
+
         // Выравнивание головок маски без движения ведущей: остальные встают на её высоту над столом
         // (Z ведущей + разница nozzle_table). Только головки маски, только на отбазированных платах.
         public StepperFrame[] align_prog()
