@@ -1538,6 +1538,9 @@ namespace tcp_to_udp
         //планировщик
         public double max_acs;
         public double max_r;
+        // люфт ремней X/Y, мм: выборка при смене направления оси в программах (0 — выкл.)
+        public double backlash_x;
+        public double backlash_y;
         public double min_dist;
 
         //настройки моторов
@@ -1867,6 +1870,8 @@ namespace tcp_to_udp
             StepperPrinter.min_dist = min_dist;
             StepperPrinter.printer_max_r = max_r;
             StepperPrinter.printer_max_acs = max_acs;
+            StepperPrinter.backlash_x = Math.Max(0, Math.Min(backlash_x, 3));
+            StepperPrinter.backlash_y = Math.Max(0, Math.Min(backlash_y, 3));
         }
 
     }

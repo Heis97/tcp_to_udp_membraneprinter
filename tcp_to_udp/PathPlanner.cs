@@ -1915,6 +1915,7 @@ namespace tcp_to_udp
 
         public double travel_xyz_vel = 8;
         public double jog_xyz_vel = 10;
+        public static double backlash_x = 0, backlash_y = 0;   // люфт ремней X/Y, мм (settings: backlash_x/y)
         public int ring_en = 0;
 
         
@@ -2203,7 +2204,41 @@ namespace tcp_to_udp
             bool pos_rel = false, extr_rel = false;
             double arc_seg = 0.2;                    // длина хорды при разбиении дуг, мм
 
-            Action add_move = () => coms.Add(new StepperFrame(pos + p_off, e_pos + e_off - e_shift, vel_cur));
+            // Люфт ремней X/Y (backlash_x/y, мм): каретка держится на половину люфта со стороны текущего
+            // направления оси. Когда направление по оси меняется, перед движением вставляется выборка люфта —
+            // сдвиг на весь люфт по этой оси на месте, без подачи. Направление до первого хода неизвестно —
+            // поправка начинается со второго движения программы.
+            double blx = backlash_x, bly = backlash_y;
+            double bcx = 0, bcy = 0;                 // текущая поправка, мм
+            var b_last = new Point3d_GL(0, 0, 0);    // предыдущая точка программы (без поправки)
+            bool b_have = false;
+            double b_last_e = 0;                     // её E без вычета e_shift
+            Action add_move = () =>
+            {
+                var p = pos + p_off;
+                var e_raw = e_pos + e_off;
+                if (blx > 0 || bly > 0)
+                {
+                    if (b_have)
+                    {
+                        double dx = p.x - b_last.x, dy = p.y - b_last.y;
+                        double nx = bcx, ny = bcy;
+                        if (blx > 0 && Math.Abs(dx) > 1e-4) nx = Math.Sign(dx) * blx / 2;
+                        if (bly > 0 && Math.Abs(dy) > 1e-4) ny = Math.Sign(dy) * bly / 2;
+                        if (nx != bcx || ny != bcy)
+                        {
+                            // выборка: на месте предыдущей точки, со стороны нового направления
+                            coms.Add(new StepperFrame(new Point3d_GL(b_last.x + nx, b_last.y + ny, b_last.z), b_last_e - e_shift, vel_cur));
+                            bcx = nx; bcy = ny;
+                        }
+                    }
+                    b_last = p.Clone();
+                    b_last_e = e_raw;
+                    b_have = true;
+                    p = new Point3d_GL(p.x + bcx, p.y + bcy, p.z);
+                }
+                coms.Add(new StepperFrame(p, e_raw - e_shift, vel_cur));
+            };
 
             for (int i = 0; i < orig_g_code.Length; i++)
             {
