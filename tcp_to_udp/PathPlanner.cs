@@ -2399,11 +2399,21 @@ namespace tcp_to_udp
 
         public void start_alternate_prog(StepperFrame[] prog_cur)
         {
-            // мембранный: маску сменили без движения — перед первым перемещением выровнять головки по Z
-            if (!mask_aligned && prog_cur.Any(f => f.kinematic && f.movement))
+            // мембранный: маску сменили без движения или Z головок двигали по одной — перед первым
+            // перемещением выровнять головки по Z. Ручные перемещения (СК «текущая»: M611, шаг XY) не
+            // выравнивают: каждая плата двигает Z от того места, где её головки сейчас (keep_heads_z)
+            if (prog_cur.Any(f => f.kinematic && f.movement))
             {
-                mask_aligned = true;
-                prog_cur = align_prog().Concat(prog_cur).ToArray();
+                if (!mask_aligned && cur_coordinate_system == coordinate_system.CURRENT) keep_heads_z();
+                else
+                {
+                    live_dz_on = false;
+                    if (!mask_aligned)
+                    {
+                        mask_aligned = true;
+                        prog_cur = align_prog().Concat(prog_cur).ToArray();
+                    }
+                }
             }
             offset_frame = comp_offset(cur_coordinate_system);
 

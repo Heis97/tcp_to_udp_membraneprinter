@@ -69,6 +69,23 @@ namespace tcp_to_udp
             return prog;
         }
 
+        // Ручное перемещение при невыровненных головках: Z ведущей каждой платы считается от её текущего
+        // положения (телеметрия) — разница с ведущей маски такая, какая есть сейчас. Головки остаются
+        // невыровненными (mask_aligned = false): печать и «Перейти в 0» выровняют их как обычно.
+        public double[] live_dz = new double[3];
+        public bool live_dz_on = false;
+        public void keep_heads_z()
+        {
+            var zt = head_z_mm(tool_active);
+            for (int b = 1; b <= 2; b++)
+            {
+                var lb = board_lead(b, print_mask);
+                live_dz[b] = lb >= 0 ? head_z_mm(lb) - zt : 0;
+            }
+            if (!live_dz_on) Console.WriteLine("Ручное перемещение: головки " + mask_string() + " остаются на своих Z (без выравнивания)");
+            live_dz_on = true;
+        }
+
         static StepperFrame[] new_frames(int n)
         {
             var a = new StepperFrame[n];
@@ -294,7 +311,8 @@ namespace tcp_to_udp
             var lb = board_lead(board, print_mask);
             if (lb >= 0)
             {
-                var z = fr.p_xyz.z + nozzle_table(lb) - nozzle_table(tool_active);
+                var dz = live_dz_on ? live_dz[board] : nozzle_table(lb) - nozzle_table(tool_active);
+                var z = fr.p_xyz.z + dz;
                 res[2] = (long)Math.Round(z * steps_mm_b(board, z_motor(lb)));
                 res[3] = (long)Math.Round(e_abs_mm * steps_mm_b(board, e_motor(lb)));
             }
